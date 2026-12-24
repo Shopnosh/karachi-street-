@@ -1,0 +1,6 @@
+{
+  "name": "Karachi Streets",
+  "description": "Open-world 3D desi street-level driving, cinematic chase missions, multi-character crew, garage upgrades, and dynamic Karachi nightlife.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

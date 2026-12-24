@@ -1,0 +1,1565 @@
+import * as THREE from 'three';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { KarachiAudioEngine } from './audio';
+import { buildKarachiCity, type CityBuildResult } from './city';
+import {
+  buildCharacterRig,
+  buildNpcVehicle,
+  buildVehicleById,
+  type CharacterRig,
+  type VehicleRig,
+} from './models';
+import { createTextureBundle, type TextureBundle } from './textures';
+import {
+  CHARACTERS,
+  INITIAL_MESSAGES,
+  MISSIONS,
+  VEHICLES,
+  type CameraMode,
+  type CharacterId,
+  type DialogueLine,
+  type GameLandmark,
+  type GamePhase,
+  type GarageState,
+  type HudSnapshot,
+  type MinimapEntity,
+  type MissionDefinition,
+  type PhoneMessage,
+  type RadioStationId,
+  type VehicleId,
+  type WeatherMode,
+} from './types';
+
+const SAVE_KEY = 'karachi_streets_save_v1';
+
+interface SavePayload {
+  cash: number;
+  rewardPoints: number;
+  ecoPoints: number;
+  completedMissions: string[];
+  garage: GarageState;
+}
+
+interface TrafficAgent {
+  rig: VehicleRig;
+  kind: 'sedan' | 'rickshaw' | 'police' | 'mafia';
+  x: number;
+  z: number;
+  yaw: number;
+  speed: number;
+  axis: 'x' | 'z';
+  dir: 1 | -1;
+  laneCoord: number;
+  minBound: number;
+  maxBound: number;
+  isPursuit: boolean;
+  hitCooldown: number;
+}
+
+interface PedAgent {
+  rig: CharacterRig;
+  x: number;
+  z: number;
+  dir: 1 | -1;
+  minZ: number;
+  maxZ: number;
+  speed: number;
+  phase: number;
+}
+
+// Pre-allocated scratch math objects (zero GC in render loop)
+const _camDesired = new THREE.Vector3();
+const _camTarget = new THREE.Vector3();
+const _fwd = new THREE.Vector3();
+const _right = new THREE.Vector3();
+
+function detectSoftwareGl(): boolean {
+  try {
+    const probe = document.createElement('canvas');
+    const gl = probe.getContext('webgl2');
+    if (!gl) return true;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+    const gpu = String(gl.getParameter(param));
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+  } catch {
+    return true;
+  }
+}
+
+export class KarachiGameEngine {
+  private container: HTMLElement;
+  private onHudUpdate: (snap: HudSnapshot) => void;
+  private isSoftwareGl: boolean;
+  private renderer: THREE.WebGLRenderer;
+  private isLowEnd: boolean;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
+  private keyLight: THREE.DirectionalLight;
+  private hemiLight: THREE.HemisphereLight;
+  private streetGlowLightA: THREE.PointLight;
+  private streetGlowLightB: THREE.PointLight;
+  private beaconGlowLight: THREE.PointLight;
+  private fog: THREE.FogExp2;
+  private textures: TextureBundle;
+  private city: CityBuildResult;
+  private audio: KarachiAudioEngine;
+
+  // Rain particle system
+  private rainLines: THREE.LineSegments;
+  private rainPositions: Float32Array;
+  private rainCount = 190;
+
+  // Player vehicle + characters
+  private playerVehicleRig: VehicleRig;
+  private parkedBikeRig: VehicleRig;
+  private bilalRig: CharacterRig;
+  private razaRig: CharacterRig;
+  private activeFootRig: CharacterRig;
+
+  // Mission checkpoint beacon
+  private beaconGroup: THREE.Group;
+  private beaconRing: THREE.Mesh;
+  private beaconCylinder: THREE.Mesh;
+
+  // AI traffic & pedestrians
+  private traffic: TrafficAgent[] = [];
+  private peds: PedAgent[] = [];
+
+  // Input state
+  private keys = new Set<string>();
+  private touchInput = { throttle: 0, steer: 0, brake: false, boost: false };
+
+  // Simulation state
+  private phase: GamePhase = 'title';
+  private cash = 500;
+  private rewardPoints = 120;
+  private ecoPoints = 40;
+  private health = 100;
+  private maxHealth = 100;
+  private stamina = 92;
+  private nitro = 100;
+  private wantedLevel = 0;
+  private characterId: CharacterId = 'bilal';
+  private cameraMode: CameraMode = 'chase';
+  private weather: WeatherMode = 'night_rain';
+  private inVehicle = true;
+  private completedMissions: string[] = [];
+  private messages: PhoneMessage[] = [...INITIAL_MESSAGES];
+  private garage: GarageState = {
+    selectedVehicle: 'gtr',
+    unlockedVehicles: ['gtr', 'rickshaw'],
+    paintHex: '#5c636e',
+    underglowHex: '#8be9ff',
+    engineLevel: 1,
+    turboLevel: 1,
+    tireLevel: 1,
+    outfitIndex: { bilal: 0, kabir: 0, raza: 0, sara: 0 },
+  };
+
+  // Physics kinematics (hero angle on left foreground matching reference screenshot!)
+  private carX = -4.0;
+  private carZ = 4.0;
+  private carYaw = -2.42;
+  private carSpeed = 0;
+  private carSteer = 0;
+  private carLateralVel = 0;
+
+  private footX = -0.85;
+  private footZ = 8.4;
+  private footYaw = 0;
+
+  // Mission & dialogue state
+  private activeMission: MissionDefinition | null = MISSIONS[0];
+  private checkpointIndex = 0;
+  private missionTimerSec = MISSIONS[0].timeLimitSec;
+  private dialogueQueue: DialogueLine[] = [];
+  private currentDialogue: DialogueLine | null = null;
+  private dialogueTimer = 0;
+  private introTimer = 0;
+  private statusToast: string | null = null;
+  private toastTimer = 0;
+  private shakeStrength = 0;
+  private hitCooldown = 0;
+
+  // Loop & lifecycle
+  private frameId = 0;
+  private disposed = false;
+  private lastTime = 0;
+  private elapsed = 0;
+  private lastHudEmit = 0;
+  private currentLandmark: GameLandmark | null = null;
+  private camFov = 58;
+
+  constructor(container: HTMLElement, onHudUpdate: (snap: HudSnapshot) => void) {
+    this.container = container;
+    this.onHudUpdate = onHudUpdate;
+    this.loadSave();
+
+    this.isSoftwareGl = detectSoftwareGl();
+    this.isLowEnd =
+      this.isSoftwareGl ||
+      window.innerWidth < 768 ||
+      /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: !this.isLowEnd,
+      powerPreference: 'high-performance',
+    });
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.22;
+    this.renderer.setPixelRatio(
+      this.isLowEnd ? 1 : Math.min(window.devicePixelRatio, 1.35)
+    );
+    this.renderer.shadowMap.enabled = !this.isLowEnd;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
+
+    container.appendChild(this.renderer.domElement);
+
+    // WebGL context loss guard
+    this.renderer.domElement.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+    });
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x0b1220);
+    this.fog = new THREE.FogExp2(0x0b1220, 0.0068);
+    this.scene.fog = this.fog;
+
+    // Zero-dependency procedural studio environment map for clearcoat paint & metallic reflections
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    pmrem.dispose();
+
+    this.camera = new THREE.PerspectiveCamera(
+      58,
+      (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight),
+      0.2,
+      700
+    );
+
+    // Balanced warm/cool lighting rig (≤3 shadow casters)
+    this.hemiLight = new THREE.HemisphereLight(0x5274a8, 0x2c241d, 0.92);
+    this.scene.add(this.hemiLight);
+
+    this.keyLight = new THREE.DirectionalLight(0xffdca8, 1.35);
+    this.keyLight.position.set(32, 58, 28);
+    this.keyLight.castShadow = !this.isLowEnd;
+    this.keyLight.shadow.mapSize.width = 512;
+    this.keyLight.shadow.mapSize.height = 512;
+    this.keyLight.shadow.camera.near = 5;
+    this.keyLight.shadow.camera.far = 140;
+    const d = 42;
+    this.keyLight.shadow.camera.left = -d;
+    this.keyLight.shadow.camera.right = d;
+    this.keyLight.shadow.camera.top = d;
+    this.keyLight.shadow.camera.bottom = -d;
+    this.keyLight.shadow.bias = -0.0005;
+    this.keyLight.shadow.normalBias = 0.02;
+    this.scene.add(this.keyLight);
+    this.scene.add(this.keyLight.target);
+
+    // Warm sodium & cool shop neon boulevard practical lights near hero strip
+    this.streetGlowLightA = new THREE.PointLight(0xffb85c, 28, 48, 1.5);
+    this.streetGlowLightA.position.set(-10, 7.6, -4);
+    this.streetGlowLightB = new THREE.PointLight(0x90d2ff, 22, 38, 1.5);
+    this.streetGlowLightB.position.set(-2.5, 4.2, 7.5);
+    this.beaconGlowLight = new THREE.PointLight(0xffd052, 32, 46, 1.4);
+    this.beaconGlowLight.position.set(0, 4.5, -80);
+    this.scene.add(this.streetGlowLightA, this.streetGlowLightB, this.beaconGlowLight);
+
+    // Procedural textures & Karachi city
+    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+    this.textures = createTextureBundle(maxAniso);
+    this.city = buildKarachiCity(this.textures);
+    this.scene.add(this.city.group);
+
+    // Hero player vehicle
+    this.playerVehicleRig = buildVehicleById(
+      this.garage.selectedVehicle,
+      this.textures.contactShadow,
+      this.garage.paintHex,
+      this.garage.underglowHex
+    );
+    this.playerVehicleRig.root.position.set(this.carX, 0, this.carZ);
+    this.playerVehicleRig.root.rotation.y = this.carYaw;
+    this.scene.add(this.playerVehicleRig.root);
+
+    // Parked heavy sport bike positioned on left edge beside the GT-R matching screenshot!
+    this.parkedBikeRig = buildVehicleById('bike', this.textures.contactShadow, '#1a1f27', '#000000');
+    this.parkedBikeRig.root.position.set(-8.2, 0, 5.2);
+    this.parkedBikeRig.root.rotation.y = -2.18;
+    this.scene.add(this.parkedBikeRig.root);
+
+    // Bilal & Raza standing beside the GT-R looking down Shahrah-e-Faisal toward the golden beacon
+    const bilalOutfit = CHARACTERS.bilal.outfitColors[this.garage.outfitIndex.bilal] || CHARACTERS.bilal.outfitColors[0];
+    this.bilalRig = buildCharacterRig(this.textures.contactShadow, 'bilal', bilalOutfit.primary, bilalOutfit.secondary);
+    this.bilalRig.root.position.set(-1.15, 0, 8.2);
+    this.bilalRig.root.rotation.y = 0.22;
+    this.scene.add(this.bilalRig.root);
+
+    const razaOutfit = CHARACTERS.raza.outfitColors[this.garage.outfitIndex.raza] || CHARACTERS.raza.outfitColors[0];
+    this.razaRig = buildCharacterRig(this.textures.contactShadow, 'raza', razaOutfit.primary, razaOutfit.secondary);
+    this.razaRig.root.position.set(0.55, 0, 8.45);
+    this.razaRig.root.rotation.y = -0.26;
+    this.scene.add(this.razaRig.root);
+
+    // Active player avatar when roaming on foot
+    this.activeFootRig = buildCharacterRig(
+      this.textures.contactShadow,
+      this.characterId,
+      bilalOutfit.primary,
+      bilalOutfit.secondary
+    );
+    this.activeFootRig.root.visible = false;
+    this.scene.add(this.activeFootRig.root);
+
+    // Golden vertical translucent checkpoint beacon (matching screenshot!)
+    this.beaconGroup = new THREE.Group();
+    this.beaconCylinder = new THREE.Mesh(
+      new THREE.CylinderGeometry(3.4, 3.6, 15.5, 24, 1, true),
+      new THREE.MeshBasicMaterial({
+        map: this.textures.beaconGrad,
+        color: 0xffd152,
+        transparent: true,
+        opacity: 0.78,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    this.beaconCylinder.position.y = 7.75;
+    this.beaconRing = new THREE.Mesh(
+      new THREE.RingGeometry(3.0, 3.8, 32),
+      new THREE.MeshBasicMaterial({
+        color: 0xffd666,
+        transparent: true,
+        opacity: 0.85,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+    );
+    this.beaconRing.rotation.x = -Math.PI / 2;
+    this.beaconRing.position.y = 0.1;
+    const beaconPool = new THREE.Mesh(
+      new THREE.PlaneGeometry(16, 22),
+      new THREE.MeshBasicMaterial({
+        map: this.textures.wetPoolWarm,
+        color: 0xffd152,
+        transparent: true,
+        opacity: 0.72,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+      })
+    );
+    beaconPool.rotation.x = -Math.PI / 2;
+    beaconPool.position.y = 0.065;
+    this.beaconGroup.add(this.beaconCylinder, this.beaconRing, beaconPool);
+    this.scene.add(this.beaconGroup);
+    this.updateBeaconPosition();
+
+    // Rain streak lines
+    this.rainPositions = new Float32Array(this.rainCount * 6);
+    const rainGeo = new THREE.BufferGeometry();
+    rainGeo.setAttribute('position', new THREE.BufferAttribute(this.rainPositions, 3));
+    for (let i = 0; i < this.rainCount; i++) {
+      this.respawnRainDrop(i, 0, -20);
+    }
+    this.rainLines = new THREE.LineSegments(
+      rainGeo,
+      new THREE.LineBasicMaterial({
+        color: 0xc2dfff,
+        transparent: true,
+        opacity: 0.34,
+        depthWrite: false,
+      })
+    );
+    this.scene.add(this.rainLines);
+
+    // Populate lively Karachi traffic & sidewalk pedestrians
+    this.spawnTraffic();
+    this.spawnPedestrians();
+
+    // Audio engine
+    this.audio = new KarachiAudioEngine();
+
+    // Set opening screenshot camera immediately!
+    this.camera.position.set(0.3, 2.35, 13.8);
+    this.camera.lookAt(0, 2.0, -40);
+
+    // Pre-compile shaders on real GPU
+    if (!this.isSoftwareGl) {
+      this.renderer.compile(this.scene, this.camera);
+    }
+
+    // Apply initial weather lighting
+    this.applyWeatherLighting();
+
+    // Events
+    window.addEventListener('resize', this.handleResize);
+    window.addEventListener('keydown', this.handleKeyDown);
+    window.addEventListener('keyup', this.handleKeyUp);
+
+    // Emit initial HUD snapshot immediately so React renders cleanly
+    this.emitHud();
+
+    // Start loop
+    this.lastTime = performance.now();
+    this.tick();
+  }
+
+  private respawnRainDrop(i: number, cx: number, cz: number) {
+    const x = cx + (Math.random() - 0.5) * 90;
+    const y = Math.random() * 28 + 2;
+    const z = cz + (Math.random() - 0.5) * 90;
+    const idx = i * 6;
+    this.rainPositions[idx] = x;
+    this.rainPositions[idx + 1] = y;
+    this.rainPositions[idx + 2] = z;
+    this.rainPositions[idx + 3] = x + 0.14;
+    this.rainPositions[idx + 4] = y - 1.55;
+    this.rainPositions[idx + 5] = z;
+  }
+
+  private spawnTraffic() {
+    const sedans = [0x8b95a1, 0x3b4859, 0x8f3330, 0xd8dce2, 0x515862];
+    const spawnList: {
+      kind: TrafficAgent['kind'];
+      axis: 'x' | 'z';
+      lane: number;
+      pos: number;
+      dir: 1 | -1;
+      speed: number;
+      minB: number;
+      maxB: number;
+      isPursuit?: boolean;
+    }[] = [
+      // Bustling Shahrah-e-Faisal traffic
+      { kind: 'rickshaw', axis: 'z', lane: 5.8, pos: -18, dir: 1, speed: 9.5, minB: -210, maxB: 105 },
+      { kind: 'sedan', axis: 'z', lane: -5.4, pos: -32, dir: -1, speed: 12.5, minB: -210, maxB: 105 },
+      { kind: 'sedan', axis: 'z', lane: 4.5, pos: -64, dir: 1, speed: 13.0, minB: -210, maxB: 105 },
+      { kind: 'rickshaw', axis: 'z', lane: -6.2, pos: -115, dir: -1, speed: 9.0, minB: -210, maxB: 105 },
+      { kind: 'sedan', axis: 'z', lane: 5.2, pos: -145, dir: 1, speed: 11.5, minB: -210, maxB: 105 },
+      // Old Bazaar shortcut traffic
+      { kind: 'rickshaw', axis: 'x', lane: -165, pos: -65, dir: -1, speed: 7.5, minB: -185, maxB: 145 },
+      { kind: 'sedan', axis: 'x', lane: -158, pos: 50, dir: 1, speed: 11.0, minB: -185, maxB: 145 },
+      // Port Road Highway
+      { kind: 'sedan', axis: 'z', lane: -179, pos: -80, dir: 1, speed: 14.5, minB: -210, maxB: 110 },
+      { kind: 'rickshaw', axis: 'z', lane: -170, pos: 15, dir: -1, speed: 9.5, minB: -210, maxB: 110 },
+      // East Avenue
+      { kind: 'sedan', axis: 'z', lane: 134, pos: -40, dir: 1, speed: 13.0, minB: -210, maxB: 110 },
+      // Mid cross street
+      { kind: 'sedan', axis: 'x', lane: -112, pos: -90, dir: 1, speed: 11.5, minB: -185, maxB: 145 },
+      { kind: 'rickshaw', axis: 'x', lane: -33, pos: 70, dir: -1, speed: 8.8, minB: -185, maxB: 145 },
+      // Patrol Police Cruiser & Mafia Interceptor SUV
+      { kind: 'police', axis: 'z', lane: -4.8, pos: -95, dir: 1, speed: 14, minB: -210, maxB: 110, isPursuit: true },
+      { kind: 'mafia', axis: 'x', lane: -162, pos: -135, dir: 1, speed: 15, minB: -185, maxB: 145, isPursuit: true },
+    ];
+
+    spawnList.forEach((s, i) => {
+      const rig = buildNpcVehicle(
+        this.textures.contactShadow,
+        s.kind,
+        sedans[i % sedans.length]
+      );
+      const x = s.axis === 'z' ? s.lane : s.pos;
+      const z = s.axis === 'z' ? s.pos : s.lane;
+      const yaw = s.axis === 'z' ? (s.dir === -1 ? 0 : Math.PI) : s.dir === -1 ? Math.PI / 2 : -Math.PI / 2;
+      rig.root.position.set(x, 0, z);
+      rig.root.rotation.y = yaw;
+      this.scene.add(rig.root);
+
+      this.traffic.push({
+        rig,
+        kind: s.kind,
+        x,
+        z,
+        yaw,
+        speed: s.speed,
+        axis: s.axis,
+        dir: s.dir,
+        laneCoord: s.lane,
+        minBound: s.minB,
+        maxBound: s.maxB,
+        isPursuit: Boolean(s.isPursuit),
+        hitCooldown: 0,
+      });
+    });
+  }
+
+  private spawnPedestrians() {
+    const outfitSets: [number, number][] = [
+      [0x6b6052, 0x2d2c28], // shalwar kameez earth
+      [0x3c4d63, 0x1e242e], // slate tunic
+      [0x6e3a32, 0x262120], // maroon kurta
+      [0x54614f, 0x262925], // olive
+      [0xc7cdd6, 0x2d333b], // white kameez
+    ];
+    for (let i = 0; i < 12; i++) {
+      const side = i % 2 === 0 ? -12.4 : 12.4;
+      const z = 12 - i * 11;
+      const [p, s] = outfitSets[i % outfitSets.length];
+      const rig = buildCharacterRig(this.textures.contactShadow, 'ped', p, s);
+      rig.root.position.set(side, 0.22, z);
+      this.scene.add(rig.root);
+      this.peds.push({
+        rig,
+        x: side,
+        z,
+        dir: i % 3 === 0 ? 1 : -1,
+        minZ: -120,
+        maxZ: 24,
+        speed: 1.3 + (i % 4) * 0.25,
+        phase: Math.random() * Math.PI * 2,
+      });
+    }
+  }
+
+  // --- Public Controls from React UI ---
+
+  public startMission(missionId?: string) {
+    this.audio.unlock();
+    const targetMission =
+      (missionId && MISSIONS.find((m) => m.id === missionId)) ||
+      MISSIONS.find((m) => m.characterId === this.characterId) ||
+      MISSIONS[0];
+
+    this.activeMission = targetMission;
+    this.characterId = targetMission.characterId;
+    this.checkpointIndex = 0;
+    this.missionTimerSec = targetMission.timeLimitSec;
+    this.health = this.maxHealth;
+    this.nitro = 100;
+    this.inVehicle = true;
+    this.wantedLevel = targetMission.id === 'port_road_run' ? 1 : 0;
+
+    // Position player right on Shahrah-e-Faisal hero launch strip
+    this.carX = -2.2;
+    this.carZ = 4.2;
+    this.carYaw = 0;
+    this.carSpeed = 0;
+    this.carLateralVel = 0;
+    this.playerVehicleRig.root.position.set(this.carX, 0, this.carZ);
+    this.playerVehicleRig.root.rotation.y = this.carYaw;
+    this.activeFootRig.root.visible = false;
+
+    // Reset Bilal & Raza for the short dramatic enter-car sequence
+    if (this.phase === 'title' && targetMission.id === 'port_road_run') {
+      this.carX = -4.0;
+      this.carZ = 4.0;
+      this.carYaw = -2.42;
+      this.playerVehicleRig.root.position.set(this.carX, 0, this.carZ);
+      this.playerVehicleRig.root.rotation.y = this.carYaw;
+      this.bilalRig.root.visible = true;
+      this.razaRig.root.visible = true;
+      this.bilalRig.root.position.set(-1.15, 0, 8.2);
+      this.razaRig.root.position.set(0.55, 0, 8.45);
+      this.phase = 'intro_cutscene';
+      this.introTimer = 0;
+      this.dialogueQueue = [
+        {
+          speaker: 'Raza',
+          speakerId: 'raza',
+          text: 'Yaar Bilal, speed thodi barha! 12 baje se pehle Port Road pohanchna hai.',
+          duration: 4.4,
+        },
+        {
+          speaker: 'Bilal',
+          speakerId: 'bilal',
+          text: 'Tu bas aas-paas nazar rakh Raza, police aur unke scouts har signal par khade hain. Aaj gaadi nahi rukegi!',
+          duration: 4.4,
+        },
+      ];
+      this.advanceDialogue();
+    } else {
+      this.bilalRig.root.visible = false;
+      this.razaRig.root.visible = false;
+      this.phase = 'playing';
+      const firstLine = targetMission.checkpoints[0]?.dialogue;
+      if (firstLine?.length) {
+        this.dialogueQueue = [...firstLine];
+        this.advanceDialogue();
+      }
+      this.showToast(`Mission Started: ${targetMission.title}`);
+    }
+
+    this.updateBeaconPosition();
+    this.emitHud();
+  }
+
+  public startFreeRoam() {
+    this.audio.unlock();
+    this.activeMission = null;
+    this.bilalRig.root.visible = false;
+    this.razaRig.root.visible = false;
+    this.phase = 'playing';
+    this.wantedLevel = 0;
+    this.inVehicle = true;
+    this.activeFootRig.root.visible = false;
+    this.updateBeaconPosition();
+    this.showToast('Free Roam — Explore Karachi Streets');
+    this.emitHud();
+  }
+
+  public toggleCameraMode() {
+    const order: CameraMode[] = ['chase', 'cinematic', 'drone'];
+    const next = order[(order.indexOf(this.cameraMode) + 1) % order.length];
+    this.cameraMode = next;
+    this.showToast(
+      next === 'chase'
+        ? 'Camera: 3rd-Person Chase'
+        : next === 'cinematic'
+        ? 'Camera: Cinematic Action'
+        : 'Camera: Tactical Drone View'
+    );
+    this.emitHud();
+  }
+
+  public setWeather(w: WeatherMode) {
+    this.weather = w;
+    this.applyWeatherLighting();
+    this.emitHud();
+  }
+
+  private applyWeatherLighting() {
+    if (this.weather === 'night_rain') {
+      this.scene.background = new THREE.Color(0x0b1220);
+      this.fog.color.setHex(0x0b1220);
+      this.fog.density = 0.0068;
+      this.hemiLight.color.setHex(0x5274a8);
+      this.hemiLight.groundColor.setHex(0x2c241d);
+      this.hemiLight.intensity = 0.92;
+      this.keyLight.color.setHex(0xffdca8);
+      this.keyLight.intensity = 1.35;
+      this.city.roadMat.roughness = 0.52;
+      this.rainLines.visible = true;
+      this.city.skyDome.visible = true;
+      this.city.stringBulbMat.color.setHex(0xffe4a0);
+      this.city.streetLightGlows.forEach((m) => m.color.setHex(0xffe09c));
+    } else if (this.weather === 'monsoon') {
+      this.scene.background = new THREE.Color(0x080f18);
+      this.fog.color.setHex(0x080f18);
+      this.fog.density = 0.0095;
+      this.hemiLight.color.setHex(0x3f608f);
+      this.hemiLight.groundColor.setHex(0x1f1b18);
+      this.hemiLight.intensity = 0.8;
+      this.keyLight.color.setHex(0xbfd8ff);
+      this.keyLight.intensity = 1.05;
+      this.city.roadMat.roughness = 0.28;
+      this.rainLines.visible = true;
+      this.city.skyDome.visible = true;
+      this.city.stringBulbMat.color.setHex(0xffcf70);
+    } else if (this.weather === 'dusk') {
+      this.scene.background = new THREE.Color(0x2a1d28);
+      this.fog.color.setHex(0x3b242c);
+      this.fog.density = 0.0052;
+      this.hemiLight.color.setHex(0xe89c78);
+      this.hemiLight.groundColor.setHex(0x36241f);
+      this.hemiLight.intensity = 1.15;
+      this.keyLight.color.setHex(0xff9b54);
+      this.keyLight.intensity = 1.95;
+      this.city.roadMat.roughness = 0.68;
+      this.rainLines.visible = false;
+      this.city.skyDome.visible = false;
+      this.city.stringBulbMat.color.setHex(0xffe09c);
+    } else {
+      // morning haze
+      this.scene.background = new THREE.Color(0x8aa8c4);
+      this.fog.color.setHex(0xa8bdd0);
+      this.fog.density = 0.0042;
+      this.hemiLight.color.setHex(0xd6e8ff);
+      this.hemiLight.groundColor.setHex(0x6b6052);
+      this.hemiLight.intensity = 1.35;
+      this.keyLight.color.setHex(0xfff1d6);
+      this.keyLight.intensity = 2.15;
+      this.city.roadMat.roughness = 0.86;
+      this.rainLines.visible = false;
+      this.city.skyDome.visible = false;
+      this.city.stringBulbMat.color.setHex(0xfff0d0);
+    }
+  }
+
+  public switchCharacter(id: CharacterId) {
+    this.characterId = id;
+    const outfitIdx = this.garage.outfitIndex[id] ?? 0;
+    const outfit = CHARACTERS[id].outfitColors[outfitIdx] || CHARACTERS[id].outfitColors[0];
+    this.scene.remove(this.activeFootRig.root);
+    this.activeFootRig = buildCharacterRig(
+      this.textures.contactShadow,
+      id,
+      outfit.primary,
+      outfit.secondary
+    );
+    this.activeFootRig.root.visible = !this.inVehicle;
+    this.activeFootRig.root.position.set(this.footX, 0, this.footZ);
+    this.scene.add(this.activeFootRig.root);
+    this.showToast(`Switched to ${CHARACTERS[id].name}`);
+    this.emitHud();
+  }
+
+  public setOutfit(id: CharacterId, index: number) {
+    this.garage.outfitIndex[id] = index;
+    const outfit = CHARACTERS[id].outfitColors[index];
+    if (outfit && id === this.characterId) {
+      this.activeFootRig.setOutfit(outfit.primary, outfit.secondary);
+    }
+    this.saveState();
+    this.emitHud();
+  }
+
+  public setPaint(hex: string) {
+    this.garage.paintHex = hex;
+    if (this.playerVehicleRig.bodyMesh) {
+      const col = new THREE.Color(hex);
+      this.playerVehicleRig.bodyMesh.forEach((m) => {
+        const mat = m.material as THREE.MeshPhysicalMaterial;
+        mat.color.copy(col);
+      });
+    }
+    this.saveState();
+    this.emitHud();
+  }
+
+  public setUnderglow(hex: string) {
+    this.garage.underglowHex = hex;
+    if (this.playerVehicleRig.underglowMat) {
+      this.playerVehicleRig.underglowMat.color.set(hex);
+      this.playerVehicleRig.underglowMat.opacity = hex === '#000000' ? 0 : 0.45;
+    }
+    this.saveState();
+    this.emitHud();
+  }
+
+  public selectOrBuyVehicle(id: VehicleId) {
+    const spec = VEHICLES[id];
+    if (!this.garage.unlockedVehicles.includes(id)) {
+      if (this.cash < spec.unlockCost) {
+        this.showToast(`Need $${spec.unlockCost} to unlock ${spec.name}`);
+        return;
+      }
+      this.cash -= spec.unlockCost;
+      this.garage.unlockedVehicles.push(id);
+      if (spec.isEV) {
+        this.ecoPoints += 120;
+      }
+      this.showToast(`Unlocked ${spec.name}!`);
+    }
+    this.garage.selectedVehicle = id;
+    this.rebuildPlayerVehicle();
+    this.saveState();
+    this.emitHud();
+  }
+
+  public upgradeStat(stat: 'engineLevel' | 'turboLevel' | 'tireLevel') {
+    const current = this.garage[stat];
+    if (current >= 3) {
+      this.showToast('Already maxed out!');
+      return;
+    }
+    const cost = current * 350;
+    if (this.cash < cost) {
+      this.showToast(`Need $${cost} for upgrade`);
+      return;
+    }
+    this.cash -= cost;
+    this.garage[stat] = current + 1;
+    this.audio.playCheckpoint();
+    this.showToast(`Upgraded to Level ${current + 1}!`);
+    this.saveState();
+    this.emitHud();
+  }
+
+  private rebuildPlayerVehicle() {
+    this.scene.remove(this.playerVehicleRig.root);
+    this.playerVehicleRig = buildVehicleById(
+      this.garage.selectedVehicle,
+      this.textures.contactShadow,
+      this.garage.paintHex,
+      this.garage.underglowHex
+    );
+    this.playerVehicleRig.root.position.set(this.carX, 0, this.carZ);
+    this.playerVehicleRig.root.rotation.y = this.carYaw;
+    this.scene.add(this.playerVehicleRig.root);
+  }
+
+  public summonRide() {
+    this.audio.playHorn();
+    if (!this.inVehicle) {
+      this.carX = this.footX + 2.2;
+      this.carZ = this.footZ - 2.0;
+      this.carYaw = this.footYaw;
+      this.carSpeed = 0;
+      this.playerVehicleRig.root.position.set(this.carX, 0, this.carZ);
+      this.playerVehicleRig.root.rotation.y = this.carYaw;
+    }
+    this.showToast(`${VEHICLES[this.garage.selectedVehicle].name} delivered!`);
+    this.emitHud();
+  }
+
+  public interactLandmark() {
+    if (!this.currentLandmark) return;
+    if (this.currentLandmark.type === 'chai') {
+      this.stamina = 100;
+      this.health = Math.min(this.maxHealth, this.health + 45);
+      this.cash = Math.max(0, this.cash - 15);
+      this.audio.playCheckpoint();
+      this.showToast('Chai Paratha enjoyed — Stamina & Health restored!');
+    } else if (this.currentLandmark.type === 'ev') {
+      this.nitro = 100;
+      this.ecoPoints += 45;
+      this.rewardPoints += 25;
+      this.audio.playCheckpoint();
+      this.showToast('Solar EV Fast Charge complete (+45 Eco Pts)');
+    } else if (this.currentLandmark.type === 'safehouse') {
+      this.health = this.maxHealth;
+      this.stamina = 100;
+      this.wantedLevel = 0;
+      this.saveState();
+      this.audio.playCheckpoint();
+      this.showToast('Rested at Sea View Safehouse — Game Saved');
+    } else if (this.currentLandmark.type === 'garage') {
+      this.showToast('Open Garage tab to tune paint, turbo & tires');
+    }
+    this.emitHud();
+  }
+
+  public toggleVehicleExit() {
+    if (this.phase !== 'playing') return;
+    if (this.inVehicle) {
+      this.inVehicle = false;
+      this.footX = this.carX + Math.cos(this.carYaw) * 2.1;
+      this.footZ = this.carZ - Math.sin(this.carYaw) * 2.1;
+      this.footYaw = this.carYaw;
+      this.activeFootRig.root.position.set(this.footX, 0, this.footZ);
+      this.activeFootRig.root.rotation.y = this.footYaw;
+      this.activeFootRig.root.visible = true;
+      this.carSpeed = 0;
+      this.showToast('On Foot — Press F near vehicle to enter');
+    } else {
+      const dist = Math.hypot(this.footX - this.carX, this.footZ - this.carZ);
+      if (dist < 6.5) {
+        this.inVehicle = true;
+        this.activeFootRig.root.visible = false;
+        this.showToast(`Driving ${VEHICLES[this.garage.selectedVehicle].name}`);
+      } else {
+        this.showToast('Move closer to your vehicle or summon via Phone');
+      }
+    }
+    this.emitHud();
+  }
+
+  public setRadioStation(station: RadioStationId) {
+    this.audio.unlock();
+    this.audio.setRadioStation(station);
+    this.emitHud();
+  }
+
+  public toggleMute() {
+    this.audio.unlock();
+    this.audio.setMuted(!this.audio.muted);
+    this.emitHud();
+  }
+
+  public toggleVoice() {
+    this.audio.voiceEnabled = !this.audio.voiceEnabled;
+    this.emitHud();
+  }
+
+  public setTouchInput(patch: Partial<typeof this.touchInput>) {
+    this.audio.unlock();
+    Object.assign(this.touchInput, patch);
+  }
+
+  public honk() {
+    this.audio.unlock();
+    this.audio.playHorn();
+  }
+
+  public markMessagesRead() {
+    this.messages = this.messages.map((m) => ({ ...m, unread: false }));
+    this.emitHud();
+  }
+
+  private showToast(msg: string) {
+    this.statusToast = msg;
+    this.toastTimer = 2.8;
+  }
+
+  private advanceDialogue() {
+    const next = this.dialogueQueue.shift() || null;
+    this.currentDialogue = next;
+    this.dialogueTimer = next ? next.duration : 0;
+    if (next) {
+      this.audio.speakDialogue(next.speakerId, next.text);
+    }
+  }
+
+  private updateBeaconPosition() {
+    if (!this.activeMission) {
+      this.beaconGroup.visible = false;
+      return;
+    }
+    const cp = this.activeMission.checkpoints[this.checkpointIndex];
+    if (!cp) {
+      this.beaconGroup.visible = false;
+      return;
+    }
+    this.beaconGroup.visible = true;
+    this.beaconGroup.position.set(cp.x, 0, cp.z);
+    if (this.beaconGlowLight) {
+      this.beaconGlowLight.position.set(cp.x, 4.5, cp.z);
+    }
+  }
+
+  // --- Event Listeners ---
+
+  private handleResize = () => {
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(w, h);
+  };
+
+  private handleKeyDown = (e: KeyboardEvent) => {
+    const k = e.key.toLowerCase();
+    if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(k)) {
+      e.preventDefault();
+    }
+    this.keys.add(k);
+    this.audio.unlock();
+
+    if (k === 'c') this.toggleCameraMode();
+    if (k === 'h') this.honk();
+    if (k === 'f') this.toggleVehicleExit();
+    if (k === 'e') this.interactLandmark();
+  };
+
+  private handleKeyUp = (e: KeyboardEvent) => {
+    this.keys.delete(e.key.toLowerCase());
+  };
+
+  // --- Persistence ---
+
+  private loadSave() {
+    try {
+      const raw = localStorage.getItem(SAVE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Partial<SavePayload>;
+      if (typeof parsed.cash === 'number') this.cash = parsed.cash;
+      if (typeof parsed.rewardPoints === 'number') this.rewardPoints = parsed.rewardPoints;
+      if (typeof parsed.ecoPoints === 'number') this.ecoPoints = parsed.ecoPoints;
+      if (Array.isArray(parsed.completedMissions)) this.completedMissions = parsed.completedMissions;
+      if (parsed.garage) {
+        this.garage = { ...this.garage, ...parsed.garage };
+      }
+    } catch {
+      // ignore corrupted save
+    }
+  }
+
+  private saveState() {
+    try {
+      const payload: SavePayload = {
+        cash: Math.round(this.cash),
+        rewardPoints: Math.round(this.rewardPoints),
+        ecoPoints: Math.round(this.ecoPoints),
+        completedMissions: this.completedMissions,
+        garage: this.garage,
+      };
+      localStorage.setItem(SAVE_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore quota errors
+    }
+  }
+
+  // --- Core Simulation Loop ---
+
+  private afterDraw(cb: () => void) {
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    const poll = () => {
+      if (this.disposed) {
+        if (sync) gl.deleteSync(sync);
+        return;
+      }
+      const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+      if (state === gl.UNSIGNALED) {
+        this.frameId = window.setTimeout(poll, 5);
+      } else {
+        if (sync) gl.deleteSync(sync);
+        this.frameId = window.setTimeout(cb, 80);
+      }
+    };
+    this.frameId = window.setTimeout(poll, 5);
+  }
+
+  private tick = () => {
+    if (this.disposed) return;
+    const now = performance.now();
+    const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
+    this.lastTime = now;
+    this.elapsed += dt;
+
+    this.stepSimulation(dt);
+    this.renderer.render(this.scene, this.camera);
+
+    if (now - this.lastHudEmit > 75) {
+      this.emitHud();
+      this.lastHudEmit = now;
+    }
+
+    if (this.isSoftwareGl) {
+      this.afterDraw(this.tick);
+    } else {
+      this.frameId = requestAnimationFrame(this.tick);
+    }
+  };
+
+  private stepSimulation(dt: number) {
+    // Timers
+    if (this.toastTimer > 0) {
+      this.toastTimer -= dt;
+      if (this.toastTimer <= 0) this.statusToast = null;
+    }
+    if (this.hitCooldown > 0) this.hitCooldown -= dt;
+    if (this.shakeStrength > 0) this.shakeStrength = Math.max(0, this.shakeStrength - dt * 2.5);
+
+    if (this.dialogueTimer > 0) {
+      this.dialogueTimer -= dt;
+      if (this.dialogueTimer <= 0) {
+        this.advanceDialogue();
+      }
+    }
+
+    // Subtle beacon pulse rotation
+    if (this.beaconGroup.visible) {
+      this.beaconCylinder.rotation.y += dt * 0.9;
+      const s = 1 + Math.sin(this.elapsed * 3.2) * 0.08;
+      this.beaconRing.scale.set(s, s, 1);
+    }
+
+    // Step traffic & pedestrians in all phases so Karachi always feels alive!
+    this.stepTraffic(dt);
+    this.stepPedestrians(dt);
+
+    // Subtle standing breathing animation on title screen
+    if (this.phase === 'title') {
+      this.bilalRig.torso.position.y = 1.16 + Math.sin(this.elapsed * 2.1) * 0.014;
+      this.razaRig.torso.position.y = 1.16 + Math.sin(this.elapsed * 2.4 + 1) * 0.014;
+      // Gentle living street camera drift echoing screenshot
+      this.camera.position.set(
+        0.25 + Math.sin(this.elapsed * 0.25) * 0.45,
+        2.35 + Math.sin(this.elapsed * 0.35) * 0.08,
+        13.6
+      );
+      this.camera.lookAt(-0.1, 2.05, -44);
+      this.updateRain(dt, 0, -18);
+      this.audio.updateContinuous(0, false, false, false, this.weather === 'monsoon' ? 1 : 0.45, 0, this.elapsed);
+      return;
+    }
+
+    if (this.phase === 'intro_cutscene') {
+      this.introTimer += dt;
+      const t = Math.min(1, this.introTimer / 3.2);
+      // Smoothly swing GT-R from hero street angle to launch alignment heading down Shahrah-e-Faisal!
+      this.carX = THREE.MathUtils.damp(this.carX, -2.2, 2.2, dt);
+      this.carZ = THREE.MathUtils.damp(this.carZ, 4.2, 2.2, dt);
+      this.carYaw = THREE.MathUtils.damp(this.carYaw, 0, 2.6, dt);
+      this.playerVehicleRig.root.position.set(this.carX, 0, this.carZ);
+      this.playerVehicleRig.root.rotation.y = this.carYaw;
+
+      // Walk Bilal & Raza toward the GT-R doors smoothly
+      this.bilalRig.root.position.lerp(new THREE.Vector3(-3.3, 0, 4.4), dt * 2.1);
+      this.razaRig.root.position.lerp(new THREE.Vector3(-1.1, 0, 4.5), dt * 2.1);
+      this.animateWalk(this.bilalRig, this.introTimer * 8);
+      this.animateWalk(this.razaRig, this.introTimer * 8 + 1);
+
+      // Smooth swoop behind the GT-R
+      _camDesired.set(
+        THREE.MathUtils.lerp(0.25, this.carX + 0.35, t),
+        THREE.MathUtils.lerp(2.35, 3.15, t),
+        THREE.MathUtils.lerp(13.6, this.carZ + 8.8, t)
+      );
+      this.camera.position.lerp(_camDesired, 1 - Math.exp(-5 * dt));
+      this.camera.lookAt(this.carX, 1.45, this.carZ - 14);
+
+      if (this.introTimer >= 2.1) {
+        this.bilalRig.root.visible = false;
+        this.razaRig.root.visible = false;
+      }
+      if (this.introTimer >= 3.25) {
+        this.carX = -2.2;
+        this.carZ = 4.2;
+        this.carYaw = 0;
+        this.phase = 'playing';
+        this.showToast('Drive! Reach Port Road before 12:00 AM');
+      }
+      this.updateRain(dt, this.carX, this.carZ - 12);
+      return;
+    }
+
+    // Active Gameplay
+    const spec = VEHICLES[this.garage.selectedVehicle];
+    let speedRatio = 0;
+    let drifting = false;
+
+    if (this.phase === 'playing') {
+      if (this.inVehicle) {
+        const up = this.keys.has('w') || this.keys.has('arrowup') || this.touchInput.throttle > 0.1;
+        const down = this.keys.has('s') || this.keys.has('arrowdown') || this.touchInput.brake;
+        const left = this.keys.has('a') || this.keys.has('arrowleft') || this.touchInput.steer < -0.15;
+        const right = this.keys.has('d') || this.keys.has('arrowright') || this.touchInput.steer > 0.15;
+        const handbrake = this.keys.has(' ');
+        const boost = (this.keys.has('shift') || this.touchInput.boost) && this.nitro > 4;
+
+        const engineMult = 1 + (this.garage.engineLevel - 1) * 0.14;
+        const turboMult = boost ? 1.32 + (this.garage.turboLevel - 1) * 0.08 : 1;
+        const maxSpd = spec.maxSpeed * engineMult * turboMult;
+
+        if (boost && up) {
+          this.nitro = Math.max(0, this.nitro - (spec.isEV ? 12 : 22) * dt);
+        } else {
+          this.nitro = Math.min(100, this.nitro + (spec.isEV ? 9 : 6) * dt);
+        }
+
+        const accel = spec.accel * engineMult * (boost ? 1.65 : 1);
+        if (up) {
+          this.carSpeed += accel * dt;
+        } else if (down) {
+          if (this.carSpeed > 1) this.carSpeed -= accel * 1.65 * dt;
+          else this.carSpeed -= accel * 0.72 * dt;
+        } else {
+          // Rolling drag
+          this.carSpeed *= Math.exp(-1.55 * dt);
+          if (Math.abs(this.carSpeed) < 0.15) this.carSpeed = 0;
+        }
+
+        if (handbrake) {
+          this.carSpeed *= Math.exp(-2.8 * dt);
+        }
+
+        this.carSpeed = THREE.MathUtils.clamp(this.carSpeed, -14, maxSpd);
+
+        // Steering
+        const targetSteer = (left ? 1 : 0) - (right ? 1 : 0);
+        this.carSteer = THREE.MathUtils.damp(this.carSteer, targetSteer, 9.5, dt);
+
+        const tireGrip = 1 + (this.garage.tireLevel - 1) * 0.15;
+        const rainSlip = this.weather === 'monsoon' ? 0.78 : this.weather === 'night_rain' ? 0.88 : 1.0;
+        const speedTurnFactor = THREE.MathUtils.clamp(Math.abs(this.carSpeed) / 9, 0, 1);
+        const dirSign = this.carSpeed >= -0.2 ? 1 : -1;
+        const driftBonus = handbrake ? 1.48 : 1;
+        this.carYaw += this.carSteer * spec.handling * driftBonus * speedTurnFactor * dirSign * dt;
+
+        // Lateral drift feel
+        const targetLat = this.carSteer * Math.abs(this.carSpeed) * (handbrake ? 0.38 : 0.11 / (tireGrip * rainSlip));
+        this.carLateralVel = THREE.MathUtils.damp(this.carLateralVel, targetLat, handbrake ? 3.5 : 7.5, dt);
+        drifting = (handbrake || Math.abs(this.carLateralVel) > 2.2) && Math.abs(this.carSpeed) > 8;
+
+        // Forward vector (-Z in Three.js local space rotated by yaw)
+        _fwd.set(-Math.sin(this.carYaw), 0, -Math.cos(this.carYaw));
+        _right.set(Math.cos(this.carYaw), 0, -Math.sin(this.carYaw));
+
+        const nextX = this.carX + (_fwd.x * this.carSpeed - _right.x * this.carLateralVel) * dt;
+        const nextZ = this.carZ + (_fwd.z * this.carSpeed - _right.z * this.carLateralVel) * dt;
+
+        // World bounds (keep inside Karachi map + Arabian Sea edge!)
+        this.carX = THREE.MathUtils.clamp(nextX, -205, 165);
+        this.carZ = THREE.MathUtils.clamp(nextZ, -208, 128);
+
+        // Building AABB collision pushout
+        const r = this.playerVehicleRig.halfW + 0.45;
+        for (const b of this.city.colliders) {
+          if (
+            this.carX > b.minX - r &&
+            this.carX < b.maxX + r &&
+            this.carZ > b.minZ - r &&
+            this.carZ < b.maxZ + r
+          ) {
+            const penL = Math.abs(this.carX - (b.minX - r));
+            const penR = Math.abs(b.maxX + r - this.carX);
+            const penT = Math.abs(this.carZ - (b.minZ - r));
+            const penB = Math.abs(b.maxZ + r - this.carZ);
+            const m = Math.min(penL, penR, penT, penB);
+            if (m === penL) this.carX = b.minX - r;
+            else if (m === penR) this.carX = b.maxX + r;
+            else if (m === penT) this.carZ = b.minZ - r;
+            else this.carZ = b.maxZ + r;
+
+            if (Math.abs(this.carSpeed) > 6 && this.hitCooldown <= 0) {
+              this.audio.playImpact(Math.abs(this.carSpeed) / 35);
+              this.shakeStrength = Math.min(0.65, Math.abs(this.carSpeed) / 55);
+              this.hitCooldown = 0.35;
+              this.health = Math.max(0, this.health - Math.abs(this.carSpeed) * 0.14);
+            }
+            this.carSpeed *= -0.25;
+          }
+        }
+
+        // Apply visual transform + wheel spinning + brake lights + body tilt
+        this.playerVehicleRig.root.position.set(this.carX, 0, this.carZ);
+        this.playerVehicleRig.root.rotation.y = this.carYaw;
+        this.playerVehicleRig.root.rotation.z = THREE.MathUtils.damp(
+          this.playerVehicleRig.root.rotation.z,
+          this.carSteer * (spec.isEV ? 0.04 : 0.055) * (spec.id === 'bike' ? 3.2 : 1) * speedTurnFactor,
+          8,
+          dt
+        );
+        this.playerVehicleRig.wheels.forEach((w) => {
+          w.rotation.x -= this.carSpeed * dt * 2.4;
+        });
+        this.playerVehicleRig.frontWheelPivots.forEach((p) => {
+          p.rotation.y = this.carSteer * 0.42;
+        });
+        this.playerVehicleRig.brakeMat.emissiveIntensity = down || handbrake ? 3.2 : 1.1;
+
+        speedRatio = Math.min(1, Math.abs(this.carSpeed) / spec.maxSpeed);
+
+        // Passive Eco points when driving EV!
+        if (spec.isEV && this.carSpeed > 8) {
+          this.ecoPoints += dt * 1.4;
+        }
+      } else {
+        // On-foot free roam movement
+        const up = this.keys.has('w') || this.keys.has('arrowup') || this.touchInput.throttle > 0.1;
+        const down = this.keys.has('s') || this.keys.has('arrowdown') || this.touchInput.brake;
+        const left = this.keys.has('a') || this.keys.has('arrowleft') || this.touchInput.steer < -0.15;
+        const right = this.keys.has('d') || this.keys.has('arrowright') || this.touchInput.steer > 0.15;
+
+        const move = (up ? 1 : 0) - (down ? 1 : 0);
+        const turn = (left ? 1 : 0) - (right ? 1 : 0);
+        this.footYaw += turn * 2.8 * dt;
+        const runSpeed = this.keys.has('shift') ? 8.5 : 4.8;
+        if (move !== 0) {
+          this.footX -= Math.sin(this.footYaw) * move * runSpeed * dt;
+          this.footZ -= Math.cos(this.footYaw) * move * runSpeed * dt;
+          this.animateWalk(this.activeFootRig, this.elapsed * (runSpeed > 6 ? 12 : 8));
+        } else {
+          this.activeFootRig.leftLeg.rotation.x = 0;
+          this.activeFootRig.rightLeg.rotation.x = 0;
+          this.activeFootRig.leftArm.rotation.x = 0;
+          this.activeFootRig.rightArm.rotation.x = 0;
+        }
+        this.activeFootRig.root.position.set(this.footX, 0, this.footZ);
+        this.activeFootRig.root.rotation.y = this.footYaw;
+      }
+
+      // Stamina gentle drain
+      this.stamina = Math.max(12, this.stamina - dt * 0.22);
+
+      // Check active mission checkpoints & timer
+      if (this.activeMission) {
+        this.missionTimerSec -= dt;
+        const cp = this.activeMission.checkpoints[this.checkpointIndex];
+        const px = this.inVehicle ? this.carX : this.footX;
+        const pz = this.inVehicle ? this.carZ : this.footZ;
+        if (cp && Math.hypot(px - cp.x, pz - cp.z) < cp.radius) {
+          this.audio.playCheckpoint();
+          if (cp.dialogue?.length) {
+            this.dialogueQueue.push(...cp.dialogue);
+            if (!this.currentDialogue) this.advanceDialogue();
+          }
+          if (cp.spawnPursuit) {
+            this.wantedLevel = Math.min(3, this.wantedLevel + 1);
+            this.showToast('Mafia scouts & police alerted!');
+          }
+          this.checkpointIndex++;
+          if (this.checkpointIndex >= this.activeMission.checkpoints.length) {
+            // Mission Complete!
+            this.phase = 'mission_complete';
+            this.cash += this.activeMission.rewardCash;
+            this.rewardPoints += this.activeMission.rewardPoints;
+            if (!this.completedMissions.includes(this.activeMission.id)) {
+              this.completedMissions.push(this.activeMission.id);
+            }
+            this.wantedLevel = 0;
+            this.saveState();
+            this.showToast(`Mission Complete! +$${this.activeMission.rewardCash}`);
+          } else {
+            this.updateBeaconPosition();
+          }
+        }
+        if (this.missionTimerSec <= 0 && this.phase === 'playing') {
+          this.phase = 'mission_failed';
+          this.showToast('Midnight passed! Retry the run.');
+        }
+      }
+
+      if (this.health <= 0 && this.phase === 'playing') {
+        this.phase = 'mission_failed';
+        this.showToast('Vehicle totaled!');
+      }
+
+      // Nearby landmark detection
+      const px = this.inVehicle ? this.carX : this.footX;
+      const pz = this.inVehicle ? this.carZ : this.footZ;
+      this.currentLandmark =
+        this.city.landmarks.find((lm) => Math.hypot(px - lm.x, pz - lm.z) < lm.radius) || null;
+    }
+
+    // Update camera smoothly based on mode (3rd-Person Chase / Cinematic / Tactical Drone)
+    this.updateCamera(dt, speedRatio);
+
+    // Move shadow-casting key light rig smoothly with player so shadows stay razor sharp
+    const focusX = this.inVehicle ? this.carX : this.footX;
+    const focusZ = this.inVehicle ? this.carZ : this.footZ;
+    this.keyLight.position.set(focusX + 30, 58, focusZ + 28);
+    this.keyLight.target.position.set(focusX, 0, focusZ);
+
+    this.updateRain(dt, focusX, focusZ - 10);
+
+    const rainAmt = this.weather === 'monsoon' ? 1 : this.weather === 'night_rain' ? 0.55 : 0;
+    this.audio.updateContinuous(
+      speedRatio,
+      this.inVehicle && this.phase === 'playing',
+      spec.isEV,
+      drifting,
+      rainAmt,
+      this.wantedLevel,
+      this.elapsed
+    );
+  }
+
+  private updateCamera(dt: number, speedRatio: number) {
+    const px = this.inVehicle ? this.carX : this.footX;
+    const pz = this.inVehicle ? this.carZ : this.footZ;
+    const yaw = this.inVehicle ? this.carYaw : this.footYaw;
+
+    const targetFov = 58 + speedRatio * 14;
+    this.camFov = THREE.MathUtils.damp(this.camFov, targetFov, 5.5, dt);
+    if (Math.abs(this.camera.fov - this.camFov) > 0.05) {
+      this.camera.fov = this.camFov;
+      this.camera.updateProjectionMatrix();
+    }
+
+    if (this.cameraMode === 'chase') {
+      const dist = this.inVehicle ? 8.8 + speedRatio * 2.2 : 5.4;
+      const h = this.inVehicle ? 3.25 : 2.6;
+      _camDesired.set(px + Math.sin(yaw) * dist, h, pz + Math.cos(yaw) * dist);
+      _camTarget.set(px - Math.sin(yaw) * 6, this.inVehicle ? 1.35 : 1.5, pz - Math.cos(yaw) * 6);
+    } else if (this.cameraMode === 'cinematic') {
+      const sweep = Math.sin(this.elapsed * 0.45) * 4.2;
+      _camDesired.set(
+        px + Math.sin(yaw) * 7.5 + Math.cos(yaw) * sweep,
+        2.35 + Math.sin(this.elapsed * 0.7) * 0.6,
+        pz + Math.cos(yaw) * 7.5 - Math.sin(yaw) * sweep
+      );
+      _camTarget.set(px - Math.sin(yaw) * 8, 1.3, pz - Math.cos(yaw) * 8);
+    } else {
+      // Top-down 3D tactical drone view
+      _camDesired.set(px + Math.sin(yaw) * 4, 34 + speedRatio * 12, pz + Math.cos(yaw) * 14);
+      _camTarget.set(px - Math.sin(yaw) * 4, 0, pz - Math.cos(yaw) * 4);
+    }
+
+    // Screen shake on collision
+    if (this.shakeStrength > 0.01) {
+      _camDesired.x += (Math.random() - 0.5) * this.shakeStrength;
+      _camDesired.y += (Math.random() - 0.5) * this.shakeStrength * 0.6;
+    }
+
+    this.camera.position.lerp(_camDesired, 1 - Math.exp(-7.5 * dt));
+    this.camera.lookAt(_camTarget);
+  }
+
+  private stepTraffic(dt: number) {
+    const px = this.inVehicle ? this.carX : this.footX;
+    const pz = this.inVehicle ? this.carZ : this.footZ;
+
+    for (const ag of this.traffic) {
+      if (ag.hitCooldown > 0) ag.hitCooldown -= dt;
+
+      // Police & Mafia lightbar flashing
+      if (ag.rig.lightBarRed) {
+        const flash = Math.sin(this.elapsed * 16) > 0;
+        if (ag.kind === 'police' && ag.rig.lightBarBlue) {
+          ag.rig.lightBarRed.color.setHex(flash ? 0xff2233 : 0x220508);
+          ag.rig.lightBarBlue.color.setHex(flash ? 0x081a38 : 0x2a8cff);
+        } else {
+          ag.rig.lightBarRed.color.setHex(flash ? 0xffa629 : 0x452008);
+        }
+      }
+
+      if (ag.isPursuit && this.wantedLevel > 0 && this.phase === 'playing') {
+        // Active chase pursuit toward player!
+        const dx = px - ag.x;
+        const dz = pz - ag.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist > 6.5 && dist < 170) {
+          const desiredYaw = Math.atan2(-dx, -dz);
+          let diff = desiredYaw - ag.yaw;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          ag.yaw += THREE.MathUtils.clamp(diff, -2.1 * dt, 2.1 * dt);
+          const chaseSpd = (ag.kind === 'police' ? 21 : 22.5) + this.wantedLevel * 2;
+          ag.x -= Math.sin(ag.yaw) * chaseSpd * dt;
+          ag.z -= Math.cos(ag.yaw) * chaseSpd * dt;
+          ag.rig.wheels.forEach((w) => (w.rotation.x -= chaseSpd * dt * 2.1));
+        }
+      } else {
+        // Normal lane cruise
+        if (ag.axis === 'z') {
+          ag.z += ag.dir * ag.speed * dt;
+          if (ag.z > ag.maxBound) ag.z = ag.minBound;
+          if (ag.z < ag.minBound) ag.z = ag.maxBound;
+          ag.yaw = ag.dir === -1 ? 0 : Math.PI;
+        } else {
+          ag.x += ag.dir * ag.speed * dt;
+          if (ag.x > ag.maxBound) ag.x = ag.minBound;
+          if (ag.x < ag.minBound) ag.x = ag.maxBound;
+          ag.yaw = ag.dir === -1 ? Math.PI / 2 : -Math.PI / 2;
+        }
+        ag.rig.wheels.forEach((w) => (w.rotation.x -= ag.speed * dt * 2.0));
+      }
+
+      ag.rig.root.position.set(ag.x, 0, ag.z);
+      ag.rig.root.rotation.y = ag.yaw;
+
+      // Player vs Traffic collision
+      if (this.phase === 'playing' && this.inVehicle && ag.hitCooldown <= 0) {
+        const d = Math.hypot(this.carX - ag.x, this.carZ - ag.z);
+        if (d < 3.4) {
+          ag.hitCooldown = 0.7;
+          const pushX = (this.carX - ag.x) / Math.max(0.1, d);
+          const pushZ = (this.carZ - ag.z) / Math.max(0.1, d);
+          this.carX += pushX * 1.1;
+          this.carZ += pushZ * 1.1;
+          this.carSpeed *= 0.45;
+          this.health = Math.max(0, this.health - (ag.isPursuit ? 10 : 5));
+          this.shakeStrength = 0.45;
+          this.audio.playImpact(0.75);
+          if (ag.kind === 'police') {
+            this.wantedLevel = Math.min(3, this.wantedLevel + 1);
+          }
+        }
+      }
+    }
+  }
+
+  private stepPedestrians(dt: number) {
+    for (const p of this.peds) {
+      p.z += p.dir * p.speed * dt;
+      if (p.z > p.maxZ) p.dir = -1;
+      if (p.z < p.minZ) p.dir = 1;
+      p.rig.root.position.set(p.x, 0.22, p.z);
+      p.rig.root.rotation.y = p.dir === -1 ? 0 : Math.PI;
+      this.animateWalk(p.rig, this.elapsed * 5.2 + p.phase);
+    }
+  }
+
+  private animateWalk(rig: CharacterRig, t: number) {
+    const s = Math.sin(t) * 0.46;
+    rig.leftLeg.rotation.x = s;
+    rig.rightLeg.rotation.x = -s;
+    rig.leftArm.rotation.x = -s * 0.7;
+    rig.rightArm.rotation.x = s * 0.7;
+  }
+
+  private updateRain(dt: number, cx: number, cz: number) {
+    if (!this.rainLines.visible) return;
+    const fallSpeed = this.weather === 'monsoon' ? 44 : 30;
+    const pos = this.rainPositions;
+    for (let i = 0; i < this.rainCount; i++) {
+      const idx = i * 6;
+      pos[idx + 1] -= fallSpeed * dt;
+      pos[idx + 4] -= fallSpeed * dt;
+      pos[idx] -= 1.8 * dt;
+      pos[idx + 3] -= 1.8 * dt;
+      if (pos[idx + 1] < 0) {
+        this.respawnRainDrop(i, cx, cz);
+      }
+    }
+    (this.rainLines.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
+  }
+
+  private emitHud() {
+    const px = this.inVehicle ? this.carX : this.footX;
+    const pz = this.inVehicle ? this.carZ : this.footZ;
+    const pyaw = this.inVehicle ? this.carYaw : this.footYaw;
+    const cp = this.activeMission?.checkpoints[this.checkpointIndex];
+    const dist = cp ? Math.round(Math.hypot(px - cp.x, pz - cp.z)) : 0;
+
+    const entities: MinimapEntity[] = [];
+    for (const lm of this.city.landmarks) {
+      entities.push({ x: lm.x, z: lm.z, type: lm.type, label: lm.name });
+    }
+    for (const t of this.traffic) {
+      entities.push({
+        x: t.x,
+        z: t.z,
+        type: t.kind === 'police' ? 'police' : t.kind === 'mafia' ? 'mafia' : 'traffic',
+      });
+    }
+    if (cp) {
+      entities.push({ x: cp.x, z: cp.z, type: 'checkpoint', label: cp.label });
+    }
+
+    const speedKmh = Math.round(Math.abs(this.carSpeed) * 3.6);
+    const gear = speedKmh < 2 ? 1 : Math.min(6, 1 + Math.floor(speedKmh / 28));
+
+    // In-game midnight countdown clock (11:48 PM -> 12:00 AM)
+    const elapsedMission = this.activeMission
+      ? Math.max(0, this.activeMission.timeLimitSec - this.missionTimerSec)
+      : 0;
+    const minute = Math.min(59, 48 + Math.floor((elapsedMission / 110) * 12));
+    const clockText = `11:${String(minute).padStart(2, '0')} PM`;
+
+    this.onHudUpdate({
+      phase: this.phase,
+      cash: Math.round(this.cash),
+      rewardPoints: Math.round(this.rewardPoints),
+      ecoPoints: Math.round(this.ecoPoints),
+      health: Math.round(this.health),
+      maxHealth: this.maxHealth,
+      stamina: Math.round(this.stamina),
+      nitro: Math.round(this.nitro),
+      speedKmh,
+      gear,
+      wantedLevel: this.wantedLevel,
+      characterId: this.characterId,
+      vehicleId: this.garage.selectedVehicle,
+      inVehicle: this.inVehicle,
+      cameraMode: this.cameraMode,
+      weather: this.weather,
+      radio: this.audio.radioStation,
+      voiceEnabled: this.audio.voiceEnabled,
+      muted: this.audio.muted,
+      activeMission: this.activeMission,
+      checkpointIndex: this.checkpointIndex,
+      missionTimerSec: Math.max(0, Math.round(this.missionTimerSec)),
+      distanceToTarget: dist,
+      dialogue: this.currentDialogue,
+      nearbyLandmark: this.currentLandmark,
+      playerX: px,
+      playerZ: pz,
+      playerYaw: pyaw,
+      entities,
+      roads: this.city.roads,
+      buildings: this.city.colliders,
+      completedMissions: [...this.completedMissions],
+      garage: { ...this.garage, outfitIndex: { ...this.garage.outfitIndex } },
+      messages: this.messages,
+      statusToast: this.statusToast,
+      clockText,
+    });
+  }
+
+  public dispose() {
+    this.disposed = true;
+    cancelAnimationFrame(this.frameId);
+    clearTimeout(this.frameId);
+    window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keyup', this.handleKeyUp);
+    this.audio.dispose();
+    this.textures.dispose();
+    this.renderer.dispose();
+    if (this.renderer.domElement.parentNode === this.container) {
+      this.container.removeChild(this.renderer.domElement);
+    }
+  }
+}
