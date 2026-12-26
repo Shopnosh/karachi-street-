@@ -250,6 +250,8 @@ export class KarachiGameEngine {
   private characterId: CharacterId = 'bilal';
   private cameraMode: CameraMode = 'chase';
   private weather: WeatherMode = 'night_rain';
+  private autoTimeSync = true;
+  private lastClockCheck = 0;
   private inVehicle = true;
   private completedMissions: string[] = [];
   private messages: PhoneMessage[] = [...INITIAL_MESSAGES];
@@ -512,8 +514,8 @@ export class KarachiGameEngine {
       this.renderer.compile(this.scene, this.camera);
     }
 
-    // Apply initial weather lighting
-    this.applyWeatherLighting();
+    // Apply initial live 24-hour time-of-day weather & lighting
+    this.syncLiveClockWeather(true);
 
     // Events
     window.addEventListener('resize', this.handleResize);
@@ -764,67 +766,137 @@ export class KarachiGameEngine {
   }
 
   public setWeather(w: WeatherMode) {
+    this.autoTimeSync = false;
     this.weather = w;
     this.applyWeatherLighting();
+    const label =
+      w === 'morning'
+        ? 'Morning'
+        : w === 'afternoon'
+          ? 'Afternoon'
+          : w === 'dusk'
+            ? 'Evening'
+            : w === 'monsoon'
+              ? 'Monsoon Rain'
+              : 'Night';
+    this.showToast(`Weather: ${label}`);
     this.emitHud();
   }
 
+  public setAutoTimeSync(enabled: boolean) {
+    this.autoTimeSync = enabled;
+    if (enabled) {
+      this.syncLiveClockWeather(true);
+      this.showToast('Live 24h Real-Time Sky ON');
+    } else {
+      this.showToast('Manual Weather Mode');
+    }
+    this.emitHud();
+  }
+
+  private getLiveWeatherMode(): WeatherMode {
+    const now = new Date();
+    const h = now.getHours() + now.getMinutes() / 60;
+    if (h >= 5 && h < 11) return 'morning';
+    if (h >= 11 && h < 16.5) return 'afternoon';
+    if (h >= 16.5 && h < 19.5) return 'dusk';
+    return 'night_rain';
+  }
+
+  private syncLiveClockWeather(force = false) {
+    if (!this.autoTimeSync) return;
+    const mode = this.getLiveWeatherMode();
+    if (force || mode !== this.weather) {
+      this.weather = mode;
+      this.applyWeatherLighting();
+    }
+  }
+
   private applyWeatherLighting() {
+    const bg = (this.scene.background instanceof THREE.Color
+      ? this.scene.background
+      : (this.scene.background = new THREE.Color(0x1b2b4a)));
+
     if (this.weather === 'night_rain') {
-      _tmpColor.setHex(0x0b1220);
-      this.scene.background = _tmpColor.clone();
-      this.fog.color.setHex(0x0b1220);
-      this.fog.density = 0.0078;
-      this.hemiLight.color.setHex(0x6388bd);
-      this.hemiLight.groundColor.setHex(0x3b2d22);
-      this.hemiLight.intensity = 1.15;
-      this.keyLight.color.setHex(0xffe0ad);
-      this.keyLight.intensity = 1.6;
+      // Bright, vivid moonlight + warm street-lit night (no murky darkness!)
+      bg.setHex(0x1d2f52);
+      this.fog.color.setHex(0x1d2f52);
+      this.fog.density = 0.0044;
+      this.renderer.toneMappingExposure = 1.42;
+      this.hemiLight.color.setHex(0x94b8ed);
+      this.hemiLight.groundColor.setHex(0x705842);
+      this.hemiLight.intensity = 2.15;
+      this.keyLight.color.setHex(0xfff0d1);
+      this.keyLight.intensity = 2.25;
       this.city.roadMat.color.setHex(0xffffff);
-      this.rainLines.visible = true;
+      this.rainLines.visible = false;
       this.city.skyDome.visible = true;
-      this.city.stringBulbMat.color.setHex(0xffe4a0);
-      this.city.streetLightGlows.forEach((m) => m.color.setHex(0xffe09c));
+      this.city.stringBulbMat.color.setHex(0xffe9aa);
+      this.city.streetLightGlows.forEach((m) => m.color.setHex(0xffe49e));
     } else if (this.weather === 'monsoon') {
-      this.scene.background = new THREE.Color(0x080f18);
-      this.fog.color.setHex(0x080f18);
-      this.fog.density = 0.0098;
-      this.hemiLight.color.setHex(0x4b70a3);
-      this.hemiLight.groundColor.setHex(0x241f1a);
-      this.hemiLight.intensity = 0.95;
-      this.keyLight.color.setHex(0xbfd8ff);
-      this.keyLight.intensity = 1.25;
-      this.city.roadMat.color.setHex(0xc8d8ee);
+      // Clear, well-lit rainy atmosphere
+      bg.setHex(0x23354f);
+      this.fog.color.setHex(0x23354f);
+      this.fog.density = 0.0068;
+      this.renderer.toneMappingExposure = 1.36;
+      this.hemiLight.color.setHex(0x88b0e2);
+      this.hemiLight.groundColor.setHex(0x52483c);
+      this.hemiLight.intensity = 1.85;
+      this.keyLight.color.setHex(0xd8e8ff);
+      this.keyLight.intensity = 1.95;
+      this.city.roadMat.color.setHex(0xdbe8f8);
       this.rainLines.visible = true;
       this.city.skyDome.visible = true;
-      this.city.stringBulbMat.color.setHex(0xffcf70);
+      this.city.stringBulbMat.color.setHex(0xffd782);
+      this.city.streetLightGlows.forEach((m) => m.color.setHex(0xffd782));
     } else if (this.weather === 'dusk') {
-      this.scene.background = new THREE.Color(0x2a1d28);
-      this.fog.color.setHex(0x3b242c);
-      this.fog.density = 0.0062;
-      this.hemiLight.color.setHex(0xe89c78);
-      this.hemiLight.groundColor.setHex(0x36241f);
-      this.hemiLight.intensity = 1.2;
-      this.keyLight.color.setHex(0xff9b54);
-      this.keyLight.intensity = 1.95;
-      this.city.roadMat.color.setHex(0xf5dfd2);
+      // Warm golden-coral Karachi evening / sunset
+      bg.setHex(0x6b3f54);
+      this.fog.color.setHex(0x7d4c59);
+      this.fog.density = 0.0046;
+      this.renderer.toneMappingExposure = 1.26;
+      this.hemiLight.color.setHex(0xf5b18c);
+      this.hemiLight.groundColor.setHex(0x5c3e32);
+      this.hemiLight.intensity = 1.65;
+      this.keyLight.color.setHex(0xffab66);
+      this.keyLight.intensity = 2.35;
+      this.city.roadMat.color.setHex(0xf7e4d8);
       this.rainLines.visible = false;
       this.city.skyDome.visible = false;
       this.city.stringBulbMat.color.setHex(0xffe09c);
-    } else {
-      // morning haze
-      this.scene.background = new THREE.Color(0x8aa8c4);
-      this.fog.color.setHex(0xa8bdd0);
-      this.fog.density = 0.0052;
-      this.hemiLight.color.setHex(0xd6e8ff);
-      this.hemiLight.groundColor.setHex(0x6b6052);
-      this.hemiLight.intensity = 1.35;
-      this.keyLight.color.setHex(0xfff1d6);
-      this.keyLight.intensity = 2.15;
-      this.city.roadMat.color.setHex(0xdcdcd8);
+      this.city.streetLightGlows.forEach((m) => m.color.setHex(0xffe09c));
+    } else if (this.weather === 'afternoon') {
+      // Bright sunlit midday Karachi sky
+      bg.setHex(0x5ea8eb);
+      this.fog.color.setHex(0x9bcdf5);
+      this.fog.density = 0.0036;
+      this.renderer.toneMappingExposure = 1.12;
+      this.hemiLight.color.setHex(0xe8f4ff);
+      this.hemiLight.groundColor.setHex(0x8c7b66);
+      this.hemiLight.intensity = 2.05;
+      this.keyLight.color.setHex(0xfff8e6);
+      this.keyLight.intensity = 2.65;
+      this.city.roadMat.color.setHex(0xeeeeea);
       this.rainLines.visible = false;
       this.city.skyDome.visible = false;
-      this.city.stringBulbMat.color.setHex(0xfff0d0);
+      this.city.stringBulbMat.color.setHex(0xe2e8f0);
+      this.city.streetLightGlows.forEach((m) => m.color.setHex(0xcbd5e1));
+    } else {
+      // Crisp bright Karachi morning
+      bg.setHex(0x8cc2eb);
+      this.fog.color.setHex(0xb3d6f2);
+      this.fog.density = 0.0042;
+      this.renderer.toneMappingExposure = 1.16;
+      this.hemiLight.color.setHex(0xdef0ff);
+      this.hemiLight.groundColor.setHex(0x7c6e5c);
+      this.hemiLight.intensity = 1.85;
+      this.keyLight.color.setHex(0xffefd1);
+      this.keyLight.intensity = 2.4;
+      this.city.roadMat.color.setHex(0xe5e6e0);
+      this.rainLines.visible = false;
+      this.city.skyDome.visible = false;
+      this.city.stringBulbMat.color.setHex(0xf4ead2);
+      this.city.streetLightGlows.forEach((m) => m.color.setHex(0xf4ead2));
     }
   }
 
@@ -916,9 +988,69 @@ export class KarachiGameEngine {
     this.emitHud();
   }
 
+  private async hydrateBundledModels() {
+    try {
+      const res = await fetch('/models/manifest.json', { cache: 'no-cache' });
+      if (!res.ok) return;
+      const manifest = (await res.json()) as {
+        cars?: { name: string; file: string; rotDeg?: number; scale?: number }[];
+        characters?: { name: string; file: string; rotDeg?: number; scale?: number }[];
+      };
+      const existingIds = new Set(this.savedAssets.map((a) => a.id));
+
+      const ingestList = async (
+        items: { name: string; file: string; rotDeg?: number; scale?: number }[] | undefined,
+        category: 'car' | 'character'
+      ) => {
+        if (!Array.isArray(items)) return;
+        for (const item of items) {
+          if (!item?.file) continue;
+          const safeId = `bundled_${category}_${item.file.replace(/[^a-z0-9]/gi, '_')}`;
+          if (existingIds.has(safeId)) continue;
+          try {
+            const fileRes = await fetch(item.file);
+            if (!fileRes.ok) continue;
+            const data = await fileRes.arrayBuffer();
+            const record: StoredAssetRecord = {
+              id: safeId,
+              name: item.name || item.file.split('/').pop()?.replace(/\.(glb|gltf)$/i, '') || 'Model',
+              category,
+              data,
+              rotDeg: item.rotDeg ?? 0,
+              scale: item.scale ?? 1.0,
+              sizeBytes: data.byteLength,
+              triCount: 0,
+              createdAt: Date.now(),
+            };
+            await saveStoredAsset(record);
+            existingIds.add(safeId);
+            if (category === 'car' && !this.activeCustomCarId) {
+              this.activeCustomCarId = safeId;
+            }
+            if (category === 'character' && !this.activeCustomCharId) {
+              this.activeCustomCharId = safeId;
+            }
+          } catch {
+            // Skip unreadable bundled entry cleanly
+          }
+        }
+      };
+
+      await ingestList(manifest.cars, 'car');
+      await ingestList(manifest.characters, 'character');
+    } catch {
+      // No bundled manifest or offline
+    }
+  }
+
   private async hydrateSavedAssets() {
     this.savedAssets = await listStoredAssets();
     if (this.disposed) return;
+
+    // Auto-import any .GLB cars/characters permanently placed in public/models/manifest.json
+    await this.hydrateBundledModels();
+    if (this.disposed) return;
+    this.savedAssets = await listStoredAssets();
 
     if (this.activeCustomCarId) {
       const rec = await getStoredAsset(this.activeCustomCarId);
@@ -1586,6 +1718,12 @@ export class KarachiGameEngine {
       }
     }
 
+    // Check real-world 24-hour live clock every 5 seconds when Auto Time Sync is ON
+    if (this.autoTimeSync && this.elapsed - this.lastClockCheck > 5) {
+      this.lastClockCheck = this.elapsed;
+      this.syncLiveClockWeather(false);
+    }
+
     // Subtle beacon pulse rotation
     if (this.beaconGroup.visible) {
       this.beaconCylinder.rotation.y += dt * 0.9;
@@ -2105,12 +2243,13 @@ export class KarachiGameEngine {
     const speedKmh = Math.round(Math.abs(this.carSpeed) * 3.6);
     const gear = speedKmh < 2 ? 1 : Math.min(6, 1 + Math.floor(speedKmh / 28));
 
-    // In-game midnight countdown clock (11:48 PM -> 12:00 AM)
-    const elapsedMission = this.activeMission
-      ? Math.max(0, this.activeMission.timeLimitSec - this.missionTimerSec)
-      : 0;
-    const minute = Math.min(59, 48 + Math.floor((elapsedMission / 110) * 12));
-    const clockText = `11:${String(minute).padStart(2, '0')} PM`;
+    // Live 24-hour real-world clock display
+    const nowDate = new Date();
+    const clockText = nowDate.toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    });
 
     this.onHudUpdate({
       phase: this.phase,
@@ -2129,6 +2268,7 @@ export class KarachiGameEngine {
       inVehicle: this.inVehicle,
       cameraMode: this.cameraMode,
       weather: this.weather,
+      autoTimeSync: this.autoTimeSync,
       radio: this.audio.radioStation,
       voiceEnabled: this.audio.voiceEnabled,
       muted: this.audio.muted,

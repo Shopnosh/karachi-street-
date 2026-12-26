@@ -540,6 +540,7 @@ export default function App() {
           onSummonRide={() => engineRef.current?.summonRide()}
           onSetRadio={(s) => engineRef.current?.setRadioStation(s)}
           onSetWeather={(w) => engineRef.current?.setWeather(w)}
+          onToggleAutoTime={(enabled) => engineRef.current?.setAutoTimeSync(enabled)}
           onToggleVoice={() => engineRef.current?.toggleVoice()}
           onToggleMute={() => engineRef.current?.toggleMute()}
           onMarkRead={() => engineRef.current?.markMessagesRead()}

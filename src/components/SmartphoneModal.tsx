@@ -1,9 +1,11 @@
 import { useState } from 'react';
 import {
   Car,
+  Clock,
   CloudRain,
   MapPin,
   MessageSquare,
+  Moon,
   Radio,
   Sun,
   Sunset,
@@ -29,6 +31,7 @@ interface SmartphoneModalProps {
   onSummonRide: () => void;
   onSetRadio: (station: RadioStationId) => void;
   onSetWeather: (weather: WeatherMode) => void;
+  onToggleAutoTime: (enabled: boolean) => void;
   onToggleVoice: () => void;
   onToggleMute: () => void;
   onMarkRead: () => void;
@@ -44,6 +47,7 @@ export function SmartphoneModal({
   onSummonRide,
   onSetRadio,
   onSetWeather,
+  onToggleAutoTime,
   onToggleVoice,
   onToggleMute,
   onMarkRead,
@@ -230,21 +234,37 @@ export function SmartphoneModal({
             </div>
 
             <div>
-              <p className="mb-2 text-[11px] font-medium text-slate-400">Weather & Time</p>
+              <div className="mb-2 flex items-center justify-between">
+                <p className="text-[11px] font-medium text-slate-400">Weather & 24h Time</p>
+                <button
+                  onClick={() => onToggleAutoTime(!hud.autoTimeSync)}
+                  className={`flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-semibold transition-colors ${
+                    hud.autoTimeSync
+                      ? 'border-emerald-400/60 bg-emerald-400/15 text-emerald-300'
+                      : 'border-white/15 bg-white/[0.04] text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <Clock className="h-3 w-3" />
+                  <span>Live 24h: {hud.autoTimeSync ? 'ON' : 'OFF'}</span>
+                </button>
+              </div>
               <div className="grid grid-cols-2 gap-1.5">
                 {[
-                  { id: 'night_rain' as WeatherMode, label: 'Night Rain', icon: CloudRain },
-                  { id: 'monsoon' as WeatherMode, label: 'Monsoon', icon: CloudRain },
-                  { id: 'dusk' as WeatherMode, label: 'Golden Dusk', icon: Sunset },
                   { id: 'morning' as WeatherMode, label: 'Morning', icon: Sun },
+                  { id: 'afternoon' as WeatherMode, label: 'Afternoon', icon: Sun },
+                  { id: 'dusk' as WeatherMode, label: 'Evening', icon: Sunset },
+                  { id: 'night_rain' as WeatherMode, label: 'Night', icon: Moon },
+                  { id: 'monsoon' as WeatherMode, label: 'Monsoon', icon: CloudRain },
                 ].map(({ id, label, icon: Icon }) => (
                   <button
                     key={id}
                     onClick={() => onSetWeather(id)}
                     className={`flex items-center justify-center gap-1.5 rounded-lg border px-2 py-2 text-xs font-medium transition-colors ${
-                      hud.weather === id
+                      hud.weather === id && !hud.autoTimeSync
                         ? 'border-sky-400 bg-sky-400/15 text-sky-300'
-                        : 'border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/10'
+                        : hud.weather === id
+                          ? 'border-[#f5b942]/60 bg-[#f5b942]/12 text-[#f5b942]'
+                          : 'border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/10'
                     }`}
                   >
                     <Icon className="h-3.5 w-3.5" />

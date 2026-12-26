@@ -4,7 +4,7 @@ export type CharacterId = 'bilal' | 'kabir' | 'raza' | 'sara';
 
 export type CameraMode = 'chase' | 'cinematic' | 'drone';
 
-export type WeatherMode = 'night_rain' | 'monsoon' | 'dusk' | 'morning';
+export type WeatherMode = 'night_rain' | 'monsoon' | 'dusk' | 'afternoon' | 'morning';
 
 export type VehicleId = 'gtr' | 'ev_gt' | 'bike' | 'rickshaw';
 
@@ -135,6 +135,7 @@ export interface HudSnapshot {
   inVehicle: boolean;
   cameraMode: CameraMode;
   weather: WeatherMode;
+  autoTimeSync: boolean;
   radio: RadioStationId;
   voiceEnabled: boolean;
   muted: boolean;
