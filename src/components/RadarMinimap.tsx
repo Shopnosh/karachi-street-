@@ -1,11 +1,11 @@
-import { useEffect, useRef } from 'react';
+import { memo, useEffect, useRef } from 'react';
 import type { HudSnapshot } from '../game/types';
 
 interface RadarMinimapProps {
   hud: HudSnapshot;
 }
 
-export function RadarMinimap({ hud }: RadarMinimapProps) {
+export const RadarMinimap = memo(function RadarMinimap({ hud }: RadarMinimapProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
@@ -32,12 +32,15 @@ export function RadarMinimap({ hud }: RadarMinimapProps) {
     ctx.translate(r, r);
     ctx.rotate(hud.playerYaw);
 
-    // Draw buildings
+    // Draw buildings (skip off-radar boxes)
     ctx.fillStyle = '#252f3a';
     for (const b of hud.buildings) {
       const rx = (b.x - b.w / 2 - hud.playerX) * scale;
       const rz = (b.z - b.d / 2 - hud.playerZ) * scale;
-      ctx.fillRect(rx, rz, b.w * scale, b.d * scale);
+      const rw = b.w * scale;
+      const rd = b.d * scale;
+      if (rx > r || rz > r || rx + rw < -r || rz + rd < -r) continue;
+      ctx.fillRect(rx, rz, rw, rd);
     }
 
     // Draw roads
@@ -189,4 +192,4 @@ export function RadarMinimap({ hud }: RadarMinimapProps) {
       />
     </div>
   );
-}
+});

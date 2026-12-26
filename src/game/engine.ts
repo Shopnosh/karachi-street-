@@ -1,5 +1,15 @@
 import * as THREE from 'three';
-import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import {
+  deleteStoredAsset,
+  getStoredAsset,
+  listStoredAssets,
+  saveStoredAsset,
+  updateStoredAssetTransform,
+  type CustomAssetMeta,
+  type StoredAssetRecord,
+} from './assetStore';
 import { KarachiAudioEngine } from './audio';
 import { buildKarachiCity, type CityBuildResult } from './city';
 import {
@@ -38,6 +48,69 @@ interface SavePayload {
   ecoPoints: number;
   completedMissions: string[];
   garage: GarageState;
+  activeCustomCarId?: string | null;
+  activeCustomCharId?: string | null;
+}
+
+/**
+ * Converts heavy Blender/Sketchfab PBR materials inside uploaded .GLB files
+ * into classic fast Lambert shaders (preserving textures, colors, alpha & glow)
+ * so even lots of custom models run smoothly like GTA Vice City.
+ */
+function optimizeGlbScene(model: THREE.Object3D): number {
+  let triCount = 0;
+  const matMap = new Map<THREE.Material, THREE.Material>();
+
+  const convertMat = (src: THREE.Material): THREE.Material => {
+    const cached = matMap.get(src);
+    if (cached) return cached;
+
+    if (
+      src instanceof THREE.MeshStandardMaterial ||
+      src instanceof THREE.MeshPhysicalMaterial
+    ) {
+      const fast = new THREE.MeshLambertMaterial({
+        color: src.color.clone(),
+        map: src.map ?? null,
+        emissive: src.emissive ? src.emissive.clone() : new THREE.Color(0x000000),
+        emissiveMap: src.emissiveMap ?? null,
+        emissiveIntensity: src.emissiveIntensity ?? 1,
+        transparent: src.transparent,
+        opacity: src.opacity,
+        alphaTest: src.alphaTest,
+        side: src.side,
+        vertexColors: src.vertexColors,
+      });
+      if (fast.map) {
+        fast.map.anisotropy = 1;
+        fast.map.generateMipmaps = true;
+      }
+      matMap.set(src, fast);
+      return fast;
+    }
+    return src;
+  };
+
+  model.traverse((obj) => {
+    if ((obj as THREE.Mesh).isMesh) {
+      const mesh = obj as THREE.Mesh;
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      mesh.frustumCulled = true;
+      const geo = mesh.geometry;
+      if (geo) {
+        if (geo.index) triCount += geo.index.count / 3;
+        else if (geo.attributes.position) triCount += geo.attributes.position.count / 3;
+      }
+      if (Array.isArray(mesh.material)) {
+        mesh.material = mesh.material.map(convertMat);
+      } else if (mesh.material) {
+        mesh.material = convertMat(mesh.material);
+      }
+    }
+  });
+
+  return Math.round(triCount);
 }
 
 interface TrafficAgent {
@@ -67,11 +140,34 @@ interface PedAgent {
   phase: number;
 }
 
-// Pre-allocated scratch math objects (zero GC in render loop)
+// Pre-allocated scratch math objects (zero GC allocations inside animate/physics loop)
 const _camDesired = new THREE.Vector3();
 const _camTarget = new THREE.Vector3();
+const _camLookCurrent = new THREE.Vector3(0, 2.0, -40);
 const _fwd = new THREE.Vector3();
 const _right = new THREE.Vector3();
+const _tmpSize = new THREE.Vector3();
+const _tmpCenter = new THREE.Vector3();
+const _tmpBox = new THREE.Box3();
+const _tmpColor = new THREE.Color();
+const _introBilalTarget = new THREE.Vector3(-3.3, 0, 4.4);
+const _introRazaTarget = new THREE.Vector3(-1.1, 0, 4.5);
+const _CULL_TRAFFIC_SQ = 180 * 180;
+const _CULL_PED_SQ = 90 * 90;
+
+function enableHeroShadows(root: THREE.Object3D) {
+  root.traverse((obj) => {
+    if ((obj as THREE.Mesh).isMesh) {
+      const mesh = obj as THREE.Mesh;
+      const mat = mesh.material as THREE.Material;
+      const isEffectPlane =
+        mat instanceof THREE.MeshBasicMaterial && (mat.transparent || mat.blending === THREE.AdditiveBlending);
+      mesh.castShadow = !isEffectPlane;
+      mesh.receiveShadow = false;
+      mesh.frustumCulled = true;
+    }
+  });
+}
 
 function detectSoftwareGl(): boolean {
   try {
@@ -98,9 +194,6 @@ export class KarachiGameEngine {
   private camera: THREE.PerspectiveCamera;
   private keyLight: THREE.DirectionalLight;
   private hemiLight: THREE.HemisphereLight;
-  private streetGlowLightA: THREE.PointLight;
-  private streetGlowLightB: THREE.PointLight;
-  private beaconGlowLight: THREE.PointLight;
   private fog: THREE.FogExp2;
   private textures: TextureBundle;
   private city: CityBuildResult;
@@ -109,7 +202,7 @@ export class KarachiGameEngine {
   // Rain particle system
   private rainLines: THREE.LineSegments;
   private rainPositions: Float32Array;
-  private rainCount = 190;
+  private rainCount = 72;
 
   // Player vehicle + characters
   private playerVehicleRig: VehicleRig;
@@ -127,12 +220,25 @@ export class KarachiGameEngine {
   private traffic: TrafficAgent[] = [];
   private peds: PedAgent[] = [];
 
-  // Input state
+  // Shared GLTF + Draco loader for fast compressed .glb cars, characters, and buildings
+  private dracoLoader: DRACOLoader;
+  private gltfLoader: GLTFLoader;
+  private clock = new THREE.Clock();
+
+  // Input state (independent flags for reliable multi-touch mobile controls)
   private keys = new Set<string>();
-  private touchInput = { throttle: 0, steer: 0, brake: false, boost: false };
+  private touchInput = {
+    throttle: false,
+    brake: false,
+    steerLeft: false,
+    steerRight: false,
+    boost: false,
+  };
 
   // Simulation state
-  private phase: GamePhase = 'title';
+  private phase: GamePhase = 'intro_splash';
+  private splashTimer = 0;
+  private readonly splashDuration = 4.6;
   private cash = 500;
   private rewardPoints = 120;
   private ecoPoints = 40;
@@ -183,6 +289,25 @@ export class KarachiGameEngine {
   private shakeStrength = 0;
   private hitCooldown = 0;
 
+  // Persistent multi-asset GLB car & character library state (IndexedDB)
+  private savedAssets: CustomAssetMeta[] = [];
+  private activeCustomCarId: string | null = null;
+  private activeCustomCharId: string | null = null;
+
+  private customModelName: string | null = null;
+  private customModelUrl: string | null = null;
+  private customModelWrapper: THREE.Group | null = null;
+  private customModelBaseScale = 1;
+  private customModelRotDeg = 0;
+  private customModelScale = 1;
+
+  private customCharName: string | null = null;
+  private customCharUrl: string | null = null;
+  private customCharWrapper: THREE.Group | null = null;
+  private customCharBaseScale = 1;
+  private customCharRotDeg = 0;
+  private customCharScale = 1;
+
   // Loop & lifecycle
   private frameId = 0;
   private disposed = false;
@@ -209,12 +334,10 @@ export class KarachiGameEngine {
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.22;
-    this.renderer.setPixelRatio(
-      this.isLowEnd ? 1 : Math.min(window.devicePixelRatio, 1.35)
-    );
-    this.renderer.shadowMap.enabled = !this.isLowEnd;
-    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
 
     container.appendChild(this.renderer.domElement);
@@ -224,103 +347,96 @@ export class KarachiGameEngine {
       e.preventDefault();
     });
 
+    // Shared GLTFLoader + DRACOLoader (ready for heavy compressed .glb models)
+    this.dracoLoader = new DRACOLoader();
+    this.dracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.7/');
+    this.gltfLoader = new GLTFLoader();
+    this.gltfLoader.setDRACOLoader(this.dracoLoader);
+
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x0b1220);
-    this.fog = new THREE.FogExp2(0x0b1220, 0.0068);
+    this.fog = new THREE.FogExp2(0x0b1220, 0.0078);
     this.scene.fog = this.fog;
-
-    // Zero-dependency procedural studio environment map for clearcoat paint & metallic reflections
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    pmrem.dispose();
 
     this.camera = new THREE.PerspectiveCamera(
       58,
       (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight),
-      0.2,
-      700
+      0.25,
+      420
     );
 
-    // Balanced warm/cool lighting rig (≤3 shadow casters)
-    this.hemiLight = new THREE.HemisphereLight(0x5274a8, 0x2c241d, 0.92);
+    // Balanced 2-light rig with 1024x1024 PCFSoftShadowMap ONLY for the player vehicle/character
+    this.hemiLight = new THREE.HemisphereLight(0x7098cc, 0x453528, 1.15);
     this.scene.add(this.hemiLight);
 
-    this.keyLight = new THREE.DirectionalLight(0xffdca8, 1.35);
-    this.keyLight.position.set(32, 58, 28);
-    this.keyLight.castShadow = !this.isLowEnd;
-    this.keyLight.shadow.mapSize.width = 512;
-    this.keyLight.shadow.mapSize.height = 512;
-    this.keyLight.shadow.camera.near = 5;
-    this.keyLight.shadow.camera.far = 140;
-    const d = 42;
-    this.keyLight.shadow.camera.left = -d;
-    this.keyLight.shadow.camera.right = d;
-    this.keyLight.shadow.camera.top = d;
-    this.keyLight.shadow.camera.bottom = -d;
+    this.keyLight = new THREE.DirectionalLight(0xffe3b5, 1.6);
+    this.keyLight.position.set(22, 42, 20);
+    this.keyLight.castShadow = true;
+    this.keyLight.shadow.mapSize.set(1024, 1024);
+    this.keyLight.shadow.camera.near = 10;
+    this.keyLight.shadow.camera.far = 110;
+    this.keyLight.shadow.camera.left = -18;
+    this.keyLight.shadow.camera.right = 18;
+    this.keyLight.shadow.camera.top = 18;
+    this.keyLight.shadow.camera.bottom = -18;
     this.keyLight.shadow.bias = -0.0005;
-    this.keyLight.shadow.normalBias = 0.02;
     this.scene.add(this.keyLight);
     this.scene.add(this.keyLight.target);
 
-    // Warm sodium & cool shop neon boulevard practical lights near hero strip
-    this.streetGlowLightA = new THREE.PointLight(0xffb85c, 28, 48, 1.5);
-    this.streetGlowLightA.position.set(-10, 7.6, -4);
-    this.streetGlowLightB = new THREE.PointLight(0x90d2ff, 22, 38, 1.5);
-    this.streetGlowLightB.position.set(-2.5, 4.2, 7.5);
-    this.beaconGlowLight = new THREE.PointLight(0xffd052, 32, 46, 1.4);
-    this.beaconGlowLight.position.set(0, 4.5, -80);
-    this.scene.add(this.streetGlowLightA, this.streetGlowLightB, this.beaconGlowLight);
-
-    // Procedural textures & Karachi city
-    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+    // Procedural textures & Karachi city (cap anisotropy at 2 for crisp wet roads at 60 FPS)
+    const maxAniso = Math.min(2, this.renderer.capabilities.getMaxAnisotropy());
     this.textures = createTextureBundle(maxAniso);
     this.city = buildKarachiCity(this.textures);
     this.scene.add(this.city.group);
 
-    // Hero player vehicle
+    // Hero player vehicle (casts crisp 1024x1024 shadow)
     this.playerVehicleRig = buildVehicleById(
       this.garage.selectedVehicle,
       this.textures.contactShadow,
       this.garage.paintHex,
       this.garage.underglowHex
     );
+    enableHeroShadows(this.playerVehicleRig.root);
     this.playerVehicleRig.root.position.set(this.carX, 0, this.carZ);
     this.playerVehicleRig.root.rotation.y = this.carYaw;
     this.scene.add(this.playerVehicleRig.root);
 
-    // Parked heavy sport bike positioned on left edge beside the GT-R matching screenshot!
+    // Parked sport bike prop (hidden shadows for max FPS)
     this.parkedBikeRig = buildVehicleById('bike', this.textures.contactShadow, '#1a1f27', '#000000');
     this.parkedBikeRig.root.position.set(-8.2, 0, 5.2);
     this.parkedBikeRig.root.rotation.y = -2.18;
     this.scene.add(this.parkedBikeRig.root);
 
-    // Bilal & Raza standing beside the GT-R looking down Shahrah-e-Faisal toward the golden beacon
+    // Built-in side characters stay hidden by default so only the player's active character appears
     const bilalOutfit = CHARACTERS.bilal.outfitColors[this.garage.outfitIndex.bilal] || CHARACTERS.bilal.outfitColors[0];
     this.bilalRig = buildCharacterRig(this.textures.contactShadow, 'bilal', bilalOutfit.primary, bilalOutfit.secondary);
     this.bilalRig.root.position.set(-1.15, 0, 8.2);
     this.bilalRig.root.rotation.y = 0.22;
+    this.bilalRig.root.visible = false;
     this.scene.add(this.bilalRig.root);
 
     const razaOutfit = CHARACTERS.raza.outfitColors[this.garage.outfitIndex.raza] || CHARACTERS.raza.outfitColors[0];
     this.razaRig = buildCharacterRig(this.textures.contactShadow, 'raza', razaOutfit.primary, razaOutfit.secondary);
     this.razaRig.root.position.set(0.55, 0, 8.45);
     this.razaRig.root.rotation.y = -0.26;
+    this.razaRig.root.visible = false;
     this.scene.add(this.razaRig.root);
 
-    // Active player avatar when roaming on foot
+    // Active player avatar when roaming on foot (hidden when driving inside car)
     this.activeFootRig = buildCharacterRig(
       this.textures.contactShadow,
       this.characterId,
       bilalOutfit.primary,
       bilalOutfit.secondary
     );
+    enableHeroShadows(this.activeFootRig.root);
     this.activeFootRig.root.visible = false;
     this.scene.add(this.activeFootRig.root);
 
     // Golden vertical translucent checkpoint beacon (matching screenshot!)
     this.beaconGroup = new THREE.Group();
     this.beaconCylinder = new THREE.Mesh(
-      new THREE.CylinderGeometry(3.4, 3.6, 15.5, 24, 1, true),
+      new THREE.CylinderGeometry(3.4, 3.6, 15.5, 16, 1, true),
       new THREE.MeshBasicMaterial({
         map: this.textures.beaconGrad,
         color: 0xffd152,
@@ -333,7 +449,7 @@ export class KarachiGameEngine {
     );
     this.beaconCylinder.position.y = 7.75;
     this.beaconRing = new THREE.Mesh(
-      new THREE.RingGeometry(3.0, 3.8, 32),
+      new THREE.RingGeometry(3.0, 3.8, 24),
       new THREE.MeshBasicMaterial({
         color: 0xffd666,
         transparent: true,
@@ -386,9 +502,10 @@ export class KarachiGameEngine {
     // Audio engine
     this.audio = new KarachiAudioEngine();
 
-    // Set opening screenshot camera immediately!
+    // Set opening screenshot camera immediately
     this.camera.position.set(0.3, 2.35, 13.8);
-    this.camera.lookAt(0, 2.0, -40);
+    _camLookCurrent.set(0, 2.0, -40);
+    this.camera.lookAt(_camLookCurrent);
 
     // Pre-compile shaders on real GPU
     if (!this.isSoftwareGl) {
@@ -406,7 +523,11 @@ export class KarachiGameEngine {
     // Emit initial HUD snapshot immediately so React renders cleanly
     this.emitHud();
 
-    // Start loop
+    // Auto-restore permanently saved .GLB cars & characters from IndexedDB
+    void this.hydrateSavedAssets();
+
+    // Start clock-driven loop
+    this.clock.start();
     this.lastTime = performance.now();
     this.tick();
   }
@@ -546,48 +667,62 @@ export class KarachiGameEngine {
     this.playerVehicleRig.root.rotation.y = this.carYaw;
     this.activeFootRig.root.visible = false;
 
-    // Reset Bilal & Raza for the short dramatic enter-car sequence
-    if (this.phase === 'title' && targetMission.id === 'port_road_run') {
-      this.carX = -4.0;
-      this.carZ = 4.0;
-      this.carYaw = -2.42;
-      this.playerVehicleRig.root.position.set(this.carX, 0, this.carZ);
-      this.playerVehicleRig.root.rotation.y = this.carYaw;
-      this.bilalRig.root.visible = true;
-      this.razaRig.root.visible = true;
-      this.bilalRig.root.position.set(-1.15, 0, 8.2);
-      this.razaRig.root.position.set(0.55, 0, 8.45);
-      this.phase = 'intro_cutscene';
-      this.introTimer = 0;
-      this.dialogueQueue = [
-        {
-          speaker: 'Raza',
-          speakerId: 'raza',
-          text: 'Yaar Bilal, speed thodi barha! 12 baje se pehle Port Road pohanchna hai.',
-          duration: 4.4,
-        },
-        {
-          speaker: 'Bilal',
-          speakerId: 'bilal',
-          text: 'Tu bas aas-paas nazar rakh Raza, police aur unke scouts har signal par khade hain. Aaj gaadi nahi rukegi!',
-          duration: 4.4,
-        },
-      ];
+    // Seat the player directly INSIDE the car and hide all extra characters for a clean GTA-style start
+    this.bilalRig.root.visible = false;
+    this.razaRig.root.visible = false;
+    this.activeFootRig.root.visible = false;
+    this.inVehicle = true;
+    this.phase = 'playing';
+
+    const firstLine = targetMission.checkpoints[0]?.dialogue;
+    if (firstLine?.length) {
+      this.dialogueQueue = [...firstLine];
       this.advanceDialogue();
-    } else {
-      this.bilalRig.root.visible = false;
-      this.razaRig.root.visible = false;
-      this.phase = 'playing';
-      const firstLine = targetMission.checkpoints[0]?.dialogue;
-      if (firstLine?.length) {
-        this.dialogueQueue = [...firstLine];
-        this.advanceDialogue();
-      }
-      this.showToast(`Mission Started: ${targetMission.title}`);
     }
+    this.showToast(`${targetMission.title}`);
 
     this.updateBeaconPosition();
     this.emitHud();
+  }
+
+  public skipIntroSplash() {
+    this.audio.unlock();
+    if (this.phase === 'intro_splash') {
+      this.phase = 'title';
+      this.splashTimer = this.splashDuration;
+      this.syncTitlePreview();
+      this.emitHud();
+    }
+  }
+
+  public returnToStartScreen() {
+    this.phase = 'title';
+    this.activeMission = null;
+    this.wantedLevel = 0;
+    this.carSpeed = 0;
+    this.carLateralVel = 0;
+    this.currentDialogue = null;
+    this.dialogueQueue = [];
+    this.dialogueTimer = 0;
+    this.carX = -4.0;
+    this.carZ = 4.0;
+    this.carYaw = -2.42;
+    this.playerVehicleRig.root.position.set(this.carX, 0, this.carZ);
+    this.playerVehicleRig.root.rotation.y = this.carYaw;
+    this.inVehicle = true;
+    this.syncTitlePreview();
+    this.updateBeaconPosition();
+    this.showToast('Returned to Start Menu');
+    this.emitHud();
+  }
+
+  private syncTitlePreview() {
+    const isPreview = this.phase === 'title' || this.phase === 'intro_splash';
+    if (!isPreview) return;
+    // Clean GTA showcase: hide all extra built-in characters; only show the player's car & chosen avatar on title
+    this.razaRig.root.visible = false;
+    this.bilalRig.root.visible = false;
+    this.activeFootRig.root.visible = false;
   }
 
   public startFreeRoam() {
@@ -595,12 +730,22 @@ export class KarachiGameEngine {
     this.activeMission = null;
     this.bilalRig.root.visible = false;
     this.razaRig.root.visible = false;
+    this.activeFootRig.root.visible = false;
     this.phase = 'playing';
     this.wantedLevel = 0;
     this.inVehicle = true;
-    this.activeFootRig.root.visible = false;
+
+    // Seat the player (including custom .GLB character) directly INSIDE the car ready to drive!
+    this.carX = -2.2;
+    this.carZ = 4.2;
+    this.carYaw = 0;
+    this.carSpeed = 0;
+    this.carLateralVel = 0;
+    this.playerVehicleRig.root.position.set(this.carX, 0, this.carZ);
+    this.playerVehicleRig.root.rotation.y = this.carYaw;
+    this.showToast('Free Roam — Press F anytime to exit car');
+
     this.updateBeaconPosition();
-    this.showToast('Free Roam — Explore Karachi Streets');
     this.emitHud();
   }
 
@@ -626,15 +771,16 @@ export class KarachiGameEngine {
 
   private applyWeatherLighting() {
     if (this.weather === 'night_rain') {
-      this.scene.background = new THREE.Color(0x0b1220);
+      _tmpColor.setHex(0x0b1220);
+      this.scene.background = _tmpColor.clone();
       this.fog.color.setHex(0x0b1220);
-      this.fog.density = 0.0068;
-      this.hemiLight.color.setHex(0x5274a8);
-      this.hemiLight.groundColor.setHex(0x2c241d);
-      this.hemiLight.intensity = 0.92;
-      this.keyLight.color.setHex(0xffdca8);
-      this.keyLight.intensity = 1.35;
-      this.city.roadMat.roughness = 0.52;
+      this.fog.density = 0.0078;
+      this.hemiLight.color.setHex(0x6388bd);
+      this.hemiLight.groundColor.setHex(0x3b2d22);
+      this.hemiLight.intensity = 1.15;
+      this.keyLight.color.setHex(0xffe0ad);
+      this.keyLight.intensity = 1.6;
+      this.city.roadMat.color.setHex(0xffffff);
       this.rainLines.visible = true;
       this.city.skyDome.visible = true;
       this.city.stringBulbMat.color.setHex(0xffe4a0);
@@ -642,26 +788,26 @@ export class KarachiGameEngine {
     } else if (this.weather === 'monsoon') {
       this.scene.background = new THREE.Color(0x080f18);
       this.fog.color.setHex(0x080f18);
-      this.fog.density = 0.0095;
-      this.hemiLight.color.setHex(0x3f608f);
-      this.hemiLight.groundColor.setHex(0x1f1b18);
-      this.hemiLight.intensity = 0.8;
+      this.fog.density = 0.0098;
+      this.hemiLight.color.setHex(0x4b70a3);
+      this.hemiLight.groundColor.setHex(0x241f1a);
+      this.hemiLight.intensity = 0.95;
       this.keyLight.color.setHex(0xbfd8ff);
-      this.keyLight.intensity = 1.05;
-      this.city.roadMat.roughness = 0.28;
+      this.keyLight.intensity = 1.25;
+      this.city.roadMat.color.setHex(0xc8d8ee);
       this.rainLines.visible = true;
       this.city.skyDome.visible = true;
       this.city.stringBulbMat.color.setHex(0xffcf70);
     } else if (this.weather === 'dusk') {
       this.scene.background = new THREE.Color(0x2a1d28);
       this.fog.color.setHex(0x3b242c);
-      this.fog.density = 0.0052;
+      this.fog.density = 0.0062;
       this.hemiLight.color.setHex(0xe89c78);
       this.hemiLight.groundColor.setHex(0x36241f);
-      this.hemiLight.intensity = 1.15;
+      this.hemiLight.intensity = 1.2;
       this.keyLight.color.setHex(0xff9b54);
       this.keyLight.intensity = 1.95;
-      this.city.roadMat.roughness = 0.68;
+      this.city.roadMat.color.setHex(0xf5dfd2);
       this.rainLines.visible = false;
       this.city.skyDome.visible = false;
       this.city.stringBulbMat.color.setHex(0xffe09c);
@@ -669,13 +815,13 @@ export class KarachiGameEngine {
       // morning haze
       this.scene.background = new THREE.Color(0x8aa8c4);
       this.fog.color.setHex(0xa8bdd0);
-      this.fog.density = 0.0042;
+      this.fog.density = 0.0052;
       this.hemiLight.color.setHex(0xd6e8ff);
       this.hemiLight.groundColor.setHex(0x6b6052);
       this.hemiLight.intensity = 1.35;
       this.keyLight.color.setHex(0xfff1d6);
       this.keyLight.intensity = 2.15;
-      this.city.roadMat.roughness = 0.86;
+      this.city.roadMat.color.setHex(0xdcdcd8);
       this.rainLines.visible = false;
       this.city.skyDome.visible = false;
       this.city.stringBulbMat.color.setHex(0xfff0d0);
@@ -684,6 +830,13 @@ export class KarachiGameEngine {
 
   public switchCharacter(id: CharacterId) {
     this.characterId = id;
+    this.activeCustomCharId = null;
+    this.customCharName = null;
+    this.customCharWrapper = null;
+    if (this.customCharUrl) {
+      URL.revokeObjectURL(this.customCharUrl);
+      this.customCharUrl = null;
+    }
     const outfitIdx = this.garage.outfitIndex[id] ?? 0;
     const outfit = CHARACTERS[id].outfitColors[outfitIdx] || CHARACTERS[id].outfitColors[0];
     this.scene.remove(this.activeFootRig.root);
@@ -693,9 +846,12 @@ export class KarachiGameEngine {
       outfit.primary,
       outfit.secondary
     );
-    this.activeFootRig.root.visible = !this.inVehicle;
+    enableHeroShadows(this.activeFootRig.root);
+    this.activeFootRig.root.visible = !this.inVehicle && this.phase === 'playing';
     this.activeFootRig.root.position.set(this.footX, 0, this.footZ);
     this.scene.add(this.activeFootRig.root);
+    this.syncTitlePreview();
+    this.saveState();
     this.showToast(`Switched to ${CHARACTERS[id].name}`);
     this.emitHud();
   }
@@ -715,7 +871,7 @@ export class KarachiGameEngine {
     if (this.playerVehicleRig.bodyMesh) {
       const col = new THREE.Color(hex);
       this.playerVehicleRig.bodyMesh.forEach((m) => {
-        const mat = m.material as THREE.MeshPhysicalMaterial;
+        const mat = m.material as THREE.MeshStandardMaterial | THREE.MeshLambertMaterial;
         mat.color.copy(col);
       });
     }
@@ -747,10 +903,397 @@ export class KarachiGameEngine {
       }
       this.showToast(`Unlocked ${spec.name}!`);
     }
+    this.activeCustomCarId = null;
+    this.customModelName = null;
+    this.customModelWrapper = null;
+    if (this.customModelUrl) {
+      URL.revokeObjectURL(this.customModelUrl);
+      this.customModelUrl = null;
+    }
     this.garage.selectedVehicle = id;
     this.rebuildPlayerVehicle();
     this.saveState();
     this.emitHud();
+  }
+
+  private async hydrateSavedAssets() {
+    this.savedAssets = await listStoredAssets();
+    if (this.disposed) return;
+
+    if (this.activeCustomCarId) {
+      const rec = await getStoredAsset(this.activeCustomCarId);
+      if (rec && rec.category === 'car') {
+        await this.applyCarRecord(rec, true);
+      } else {
+        this.activeCustomCarId = null;
+      }
+    }
+    if (this.activeCustomCharId) {
+      const rec = await getStoredAsset(this.activeCustomCharId);
+      if (rec && rec.category === 'character') {
+        await this.applyCharRecord(rec, true);
+      } else {
+        this.activeCustomCharId = null;
+      }
+    }
+    if (!this.disposed) this.emitHud();
+  }
+
+  private async applyCarRecord(rec: StoredAssetRecord, silent = false) {
+    if (this.customModelUrl) {
+      URL.revokeObjectURL(this.customModelUrl);
+      this.customModelUrl = null;
+    }
+    const blob = new Blob([rec.data], { type: 'model/gltf-binary' });
+    const url = URL.createObjectURL(blob);
+    this.customModelUrl = url;
+
+    const gltf = await this.gltfLoader.loadAsync(url);
+    const model = gltf.scene;
+    const triCount = optimizeGlbScene(model);
+
+    const autoWheels: THREE.Object3D[] = [];
+    model.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        const lname = (obj.name || '').toLowerCase();
+        if (lname.includes('wheel') || lname.includes('tire') || lname.includes('tyre')) {
+          autoWheels.push(obj);
+        }
+      }
+    });
+
+    _tmpBox.setFromObject(model);
+    _tmpBox.getSize(_tmpSize);
+    _tmpBox.getCenter(_tmpCenter);
+
+    const maxHoriz = Math.max(_tmpSize.x, _tmpSize.z, 0.001);
+    const baseScale = 4.85 / maxHoriz;
+    this.customModelBaseScale = baseScale;
+    this.customModelScale = rec.scale;
+    this.customModelRotDeg = rec.rotDeg;
+
+    model.position.set(-_tmpCenter.x, -_tmpBox.min.y, -_tmpCenter.z);
+
+    const innerPivot = new THREE.Group();
+    innerPivot.add(model);
+    innerPivot.scale.setScalar(baseScale * this.customModelScale);
+    innerPivot.rotation.y = THREE.MathUtils.degToRad(this.customModelRotDeg);
+
+    const root = new THREE.Group();
+    const shadowPlane = new THREE.Mesh(
+      new THREE.PlaneGeometry(3.2, 6.0),
+      new THREE.MeshBasicMaterial({
+        map: this.textures.contactShadow,
+        transparent: true,
+        depthWrite: false,
+        opacity: 0.85,
+      })
+    );
+    shadowPlane.rotation.x = -Math.PI / 2;
+    shadowPlane.position.y = 0.03;
+
+    const ugColor = new THREE.Color(
+      this.garage.underglowHex === '#000000' ? '#000000' : this.garage.underglowHex
+    );
+    const underglowMat = new THREE.MeshBasicMaterial({
+      color: ugColor,
+      transparent: true,
+      opacity: this.garage.underglowHex === '#000000' ? 0 : 0.55,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    const underglowPlane = new THREE.Mesh(new THREE.PlaneGeometry(2.7, 5.4), underglowMat);
+    underglowPlane.rotation.x = -Math.PI / 2;
+    underglowPlane.position.y = 0.05;
+
+    const dummyBrakeMat = new THREE.MeshLambertMaterial({
+      color: 0xcc1e1e,
+      emissive: 0xff1e27,
+      emissiveIntensity: 1.5,
+    });
+
+    root.add(shadowPlane, underglowPlane, innerPivot);
+    root.position.set(this.carX, 0, this.carZ);
+    root.rotation.y = this.carYaw;
+
+    this.scene.remove(this.playerVehicleRig.root);
+    this.customModelWrapper = innerPivot;
+    this.customModelName = rec.name;
+    this.activeCustomCarId = rec.id;
+    this.playerVehicleRig = {
+      root,
+      underglowMat,
+      brakeMat: dummyBrakeMat,
+      wheels: autoWheels,
+      frontWheelPivots: [],
+      halfW: 1.1,
+      halfL: 2.5,
+    };
+    enableHeroShadows(innerPivot);
+    this.scene.add(root);
+    this.saveState();
+    if (!silent) {
+      this.audio.playCheckpoint();
+      const heavyNote = triCount > 45000 ? ' (High poly — low-poly recommended)' : '';
+      this.showToast(`Active Car: ${rec.name}${heavyNote}`);
+    }
+    this.emitHud();
+  }
+
+  private async applyCharRecord(rec: StoredAssetRecord, silent = false) {
+    if (this.customCharUrl) {
+      URL.revokeObjectURL(this.customCharUrl);
+      this.customCharUrl = null;
+    }
+    const blob = new Blob([rec.data], { type: 'model/gltf-binary' });
+    const url = URL.createObjectURL(blob);
+    this.customCharUrl = url;
+
+    const gltf = await this.gltfLoader.loadAsync(url);
+    const model = gltf.scene;
+    const triCount = optimizeGlbScene(model);
+
+    _tmpBox.setFromObject(model);
+    _tmpBox.getSize(_tmpSize);
+    _tmpBox.getCenter(_tmpCenter);
+
+    const baseScale = 1.78 / Math.max(_tmpSize.y, 0.001);
+    this.customCharBaseScale = baseScale;
+    this.customCharScale = rec.scale;
+    this.customCharRotDeg = rec.rotDeg;
+
+    model.position.set(-_tmpCenter.x, -_tmpBox.min.y, -_tmpCenter.z);
+
+    const innerPivot = new THREE.Group();
+    innerPivot.add(model);
+    innerPivot.scale.setScalar(baseScale * this.customCharScale);
+    innerPivot.rotation.y = THREE.MathUtils.degToRad(this.customCharRotDeg);
+
+    const root = new THREE.Group();
+    const shadowPlane = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.95, 0.95),
+      new THREE.MeshBasicMaterial({
+        map: this.textures.contactShadow,
+        transparent: true,
+        depthWrite: false,
+        opacity: 0.78,
+      })
+    );
+    shadowPlane.rotation.x = -Math.PI / 2;
+    shadowPlane.position.y = 0.03;
+    root.add(shadowPlane, innerPivot);
+    root.position.set(this.footX, 0, this.footZ);
+    root.rotation.y = this.footYaw;
+    root.visible = !this.inVehicle;
+
+    const dummyLimb = new THREE.Group();
+    const dummyTorso = new THREE.Mesh(new THREE.BoxGeometry(0.01, 0.01, 0.01));
+    dummyTorso.visible = false;
+
+    this.scene.remove(this.activeFootRig.root);
+    this.customCharWrapper = innerPivot;
+    this.customCharName = rec.name;
+    this.activeCustomCharId = rec.id;
+    this.activeFootRig = {
+      root,
+      leftLeg: dummyLimb,
+      rightLeg: dummyLimb,
+      leftArm: dummyLimb,
+      rightArm: dummyLimb,
+      torso: dummyTorso,
+      headGroup: dummyLimb,
+      setOutfit: () => {},
+    };
+    enableHeroShadows(innerPivot);
+    this.scene.add(root);
+
+    // Keep all built-in characters hidden; keep the player seated inside the car during play (press F to step out)
+    this.bilalRig.root.visible = false;
+    this.razaRig.root.visible = false;
+    if (this.phase === 'title' || this.phase === 'intro_splash') {
+      this.syncTitlePreview();
+    } else {
+      root.visible = !this.inVehicle;
+    }
+
+    this.saveState();
+    if (!silent) {
+      this.audio.playCheckpoint();
+      const heavyNote = triCount > 45000 ? ' (High poly)' : '';
+      this.showToast(`Equipped: ${rec.name} (Press F to exit/enter car)${heavyNote}`);
+    }
+    this.emitHud();
+  }
+
+  public async loadCustomCarGlb(file: File) {
+    this.audio.unlock();
+    this.showToast(`Saving & optimizing ${file.name}...`);
+    this.emitHud();
+    try {
+      const data = await file.arrayBuffer();
+      const probeUrl = URL.createObjectURL(new Blob([data], { type: 'model/gltf-binary' }));
+      let rotDeg = 0;
+      let triCount = 0;
+      try {
+        const gltf = await this.gltfLoader.loadAsync(probeUrl);
+        triCount = optimizeGlbScene(gltf.scene);
+        _tmpBox.setFromObject(gltf.scene);
+        _tmpBox.getSize(_tmpSize);
+        rotDeg = _tmpSize.x > _tmpSize.z * 1.15 ? 90 : 0;
+      } finally {
+        URL.revokeObjectURL(probeUrl);
+      }
+      const record: StoredAssetRecord = {
+        id: `car_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: file.name.replace(/\.(glb|gltf)$/i, ''),
+        category: 'car',
+        data,
+        rotDeg,
+        scale: 1.0,
+        sizeBytes: data.byteLength,
+        triCount,
+        createdAt: Date.now(),
+      };
+      await saveStoredAsset(record);
+      this.savedAssets = await listStoredAssets();
+      await this.applyCarRecord(record);
+    } catch {
+      this.showToast('Could not load GLB (verify valid .glb/.gltf file)');
+      this.emitHud();
+    }
+  }
+
+  public async loadCustomCharGlb(file: File) {
+    this.audio.unlock();
+    this.showToast(`Saving & optimizing ${file.name}...`);
+    this.emitHud();
+    try {
+      const data = await file.arrayBuffer();
+      const probeUrl = URL.createObjectURL(new Blob([data], { type: 'model/gltf-binary' }));
+      let triCount = 0;
+      try {
+        const gltf = await this.gltfLoader.loadAsync(probeUrl);
+        triCount = optimizeGlbScene(gltf.scene);
+      } finally {
+        URL.revokeObjectURL(probeUrl);
+      }
+      const record: StoredAssetRecord = {
+        id: `char_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: file.name.replace(/\.(glb|gltf)$/i, ''),
+        category: 'character',
+        data,
+        rotDeg: 0,
+        scale: 1.0,
+        sizeBytes: data.byteLength,
+        triCount,
+        createdAt: Date.now(),
+      };
+      await saveStoredAsset(record);
+      this.savedAssets = await listStoredAssets();
+      await this.applyCharRecord(record);
+    } catch {
+      this.showToast('Could not load Character GLB');
+      this.emitHud();
+    }
+  }
+
+  public async activateSavedAsset(id: string) {
+    const rec = await getStoredAsset(id);
+    if (!rec) return;
+    try {
+      if (rec.category === 'car') {
+        await this.applyCarRecord(rec);
+      } else {
+        await this.applyCharRecord(rec);
+      }
+    } catch {
+      this.showToast('Could not activate saved model');
+    }
+  }
+
+  public async deleteSavedAsset(id: string) {
+    await deleteStoredAsset(id);
+    if (this.activeCustomCarId === id) {
+      this.clearCustomCar();
+    }
+    if (this.activeCustomCharId === id) {
+      this.clearCustomChar();
+    }
+    this.savedAssets = await listStoredAssets();
+    this.showToast('Removed saved .GLB model');
+    this.emitHud();
+  }
+
+  public rotateCustomCar() {
+    if (!this.customModelWrapper) return;
+    this.customModelRotDeg = (this.customModelRotDeg + 90) % 360;
+    this.customModelWrapper.rotation.y = THREE.MathUtils.degToRad(this.customModelRotDeg);
+    if (this.activeCustomCarId) {
+      void updateStoredAssetTransform(this.activeCustomCarId, { rotDeg: this.customModelRotDeg });
+      this.savedAssets = this.savedAssets.map((a) =>
+        a.id === this.activeCustomCarId ? { ...a, rotDeg: this.customModelRotDeg } : a
+      );
+    }
+    this.showToast(`Car angle: ${this.customModelRotDeg}°`);
+    this.emitHud();
+  }
+
+  public setCustomCarScale(scale: number) {
+    if (!this.customModelWrapper) return;
+    this.customModelScale = THREE.MathUtils.clamp(scale, 0.5, 2.0);
+    this.customModelWrapper.scale.setScalar(this.customModelBaseScale * this.customModelScale);
+    if (this.activeCustomCarId) {
+      void updateStoredAssetTransform(this.activeCustomCarId, { scale: this.customModelScale });
+      this.savedAssets = this.savedAssets.map((a) =>
+        a.id === this.activeCustomCarId ? { ...a, scale: this.customModelScale } : a
+      );
+    }
+    this.emitHud();
+  }
+
+  public rotateCustomChar() {
+    if (!this.customCharWrapper) return;
+    this.customCharRotDeg = (this.customCharRotDeg + 90) % 360;
+    this.customCharWrapper.rotation.y = THREE.MathUtils.degToRad(this.customCharRotDeg);
+    if (this.activeCustomCharId) {
+      void updateStoredAssetTransform(this.activeCustomCharId, { rotDeg: this.customCharRotDeg });
+      this.savedAssets = this.savedAssets.map((a) =>
+        a.id === this.activeCustomCharId ? { ...a, rotDeg: this.customCharRotDeg } : a
+      );
+    }
+    this.showToast(`Character angle: ${this.customCharRotDeg}°`);
+    this.emitHud();
+  }
+
+  public setCustomCharScale(scale: number) {
+    if (!this.customCharWrapper) return;
+    this.customCharScale = THREE.MathUtils.clamp(scale, 0.5, 2.0);
+    this.customCharWrapper.scale.setScalar(this.customCharBaseScale * this.customCharScale);
+    if (this.activeCustomCharId) {
+      void updateStoredAssetTransform(this.activeCustomCharId, { scale: this.customCharScale });
+      this.savedAssets = this.savedAssets.map((a) =>
+        a.id === this.activeCustomCharId ? { ...a, scale: this.customCharScale } : a
+      );
+    }
+    this.emitHud();
+  }
+
+  public clearCustomCar() {
+    this.activeCustomCarId = null;
+    this.customModelName = null;
+    this.customModelWrapper = null;
+    if (this.customModelUrl) {
+      URL.revokeObjectURL(this.customModelUrl);
+      this.customModelUrl = null;
+    }
+    this.rebuildPlayerVehicle();
+    this.saveState();
+    this.showToast('Restored default Karachi vehicle');
+    this.emitHud();
+  }
+
+  public clearCustomChar() {
+    this.switchCharacter(this.characterId);
   }
 
   public upgradeStat(stat: 'engineLevel' | 'turboLevel' | 'tireLevel') {
@@ -780,6 +1323,7 @@ export class KarachiGameEngine {
       this.garage.paintHex,
       this.garage.underglowHex
     );
+    enableHeroShadows(this.playerVehicleRig.root);
     this.playerVehicleRig.root.position.set(this.carX, 0, this.carZ);
     this.playerVehicleRig.root.rotation.y = this.carYaw;
     this.scene.add(this.playerVehicleRig.root);
@@ -909,9 +1453,6 @@ export class KarachiGameEngine {
     }
     this.beaconGroup.visible = true;
     this.beaconGroup.position.set(cp.x, 0, cp.z);
-    if (this.beaconGlowLight) {
-      this.beaconGlowLight.position.set(cp.x, 4.5, cp.z);
-    }
   }
 
   // --- Event Listeners ---
@@ -956,6 +1497,12 @@ export class KarachiGameEngine {
       if (parsed.garage) {
         this.garage = { ...this.garage, ...parsed.garage };
       }
+      if (typeof parsed.activeCustomCarId === 'string' || parsed.activeCustomCarId === null) {
+        this.activeCustomCarId = parsed.activeCustomCarId;
+      }
+      if (typeof parsed.activeCustomCharId === 'string' || parsed.activeCustomCharId === null) {
+        this.activeCustomCharId = parsed.activeCustomCharId;
+      }
     } catch {
       // ignore corrupted save
     }
@@ -969,6 +1516,8 @@ export class KarachiGameEngine {
         ecoPoints: Math.round(this.ecoPoints),
         completedMissions: this.completedMissions,
         garage: this.garage,
+        activeCustomCarId: this.activeCustomCarId,
+        activeCustomCharId: this.activeCustomCharId,
       };
       localStorage.setItem(SAVE_KEY, JSON.stringify(payload));
     } catch {
@@ -1000,15 +1549,16 @@ export class KarachiGameEngine {
 
   private tick = () => {
     if (this.disposed) return;
+    // Frame-rate independent clamped deltaTime via THREE.Clock (locks fast arcade feel across all displays)
+    const dt = Math.min(this.clock.getDelta(), 0.05) || 0.016;
     const now = performance.now();
-    const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
     this.lastTime = now;
     this.elapsed += dt;
 
     this.stepSimulation(dt);
     this.renderer.render(this.scene, this.camera);
 
-    if (now - this.lastHudEmit > 75) {
+    if (now - this.lastHudEmit > 150) {
       this.emitHud();
       this.lastHudEmit = now;
     }
@@ -1043,9 +1593,44 @@ export class KarachiGameEngine {
       this.beaconRing.scale.set(s, s, 1);
     }
 
-    // Step traffic & pedestrians in all phases so Karachi always feels alive!
+    // Distance culling beyond 180 units for static city props/buildings + dynamic traffic/peds
+    const cullX = this.inVehicle ? this.carX : this.footX;
+    const cullZ = this.inVehicle ? this.carZ : this.footZ;
+    const cullList = this.city.cullableObjects;
+    for (let i = 0; i < cullList.length; i++) {
+      const e = cullList[i];
+      const dx = e.x - cullX;
+      const dz = e.z - cullZ;
+      e.obj.visible = dx * dx + dz * dz <= e.maxDistSq;
+    }
+
+    // Step traffic & pedestrians in all phases so Karachi always feels alive
     this.stepTraffic(dt);
     this.stepPedestrians(dt);
+
+    // Pre-game cinematic loading video sequence (live 3D fly-through down Shahrah-e-Faisal!)
+    if (this.phase === 'intro_splash') {
+      this.splashTimer += dt;
+      const p = Math.min(1, this.splashTimer / this.splashDuration);
+      const ease = 1 - Math.pow(1 - p, 2.2);
+      this.camera.position.set(
+        THREE.MathUtils.lerp(-4.5, 0.25, ease) + Math.sin(this.elapsed * 0.6) * 0.35,
+        THREE.MathUtils.lerp(11.5, 2.35, ease),
+        THREE.MathUtils.lerp(-78, 13.6, ease)
+      );
+      this.camera.lookAt(
+        THREE.MathUtils.lerp(0, -0.1, ease),
+        THREE.MathUtils.lerp(2.8, 2.05, ease),
+        THREE.MathUtils.lerp(-140, -44, ease)
+      );
+      this.updateRain(dt, 0, THREE.MathUtils.lerp(-90, -18, ease));
+      if (this.splashTimer >= this.splashDuration) {
+        this.phase = 'title';
+        this.syncTitlePreview();
+        this.emitHud();
+      }
+      return;
+    }
 
     // Subtle standing breathing animation on title screen
     if (this.phase === 'title') {
@@ -1074,8 +1659,8 @@ export class KarachiGameEngine {
       this.playerVehicleRig.root.rotation.y = this.carYaw;
 
       // Walk Bilal & Raza toward the GT-R doors smoothly
-      this.bilalRig.root.position.lerp(new THREE.Vector3(-3.3, 0, 4.4), dt * 2.1);
-      this.razaRig.root.position.lerp(new THREE.Vector3(-1.1, 0, 4.5), dt * 2.1);
+      this.bilalRig.root.position.lerp(_introBilalTarget, dt * 2.1);
+      this.razaRig.root.position.lerp(_introRazaTarget, dt * 2.1);
       this.animateWalk(this.bilalRig, this.introTimer * 8);
       this.animateWalk(this.razaRig, this.introTimer * 8 + 1);
 
@@ -1110,56 +1695,60 @@ export class KarachiGameEngine {
 
     if (this.phase === 'playing') {
       if (this.inVehicle) {
-        const up = this.keys.has('w') || this.keys.has('arrowup') || this.touchInput.throttle > 0.1;
+        const up =
+          this.keys.has('w') ||
+          this.keys.has('arrowup') ||
+          this.touchInput.throttle ||
+          this.touchInput.boost;
         const down = this.keys.has('s') || this.keys.has('arrowdown') || this.touchInput.brake;
-        const left = this.keys.has('a') || this.keys.has('arrowleft') || this.touchInput.steer < -0.15;
-        const right = this.keys.has('d') || this.keys.has('arrowright') || this.touchInput.steer > 0.15;
+        const left = this.keys.has('a') || this.keys.has('arrowleft') || this.touchInput.steerLeft;
+        const right = this.keys.has('d') || this.keys.has('arrowright') || this.touchInput.steerRight;
         const handbrake = this.keys.has(' ');
         const boost = (this.keys.has('shift') || this.touchInput.boost) && this.nitro > 4;
 
         const engineMult = 1 + (this.garage.engineLevel - 1) * 0.14;
-        const turboMult = boost ? 1.32 + (this.garage.turboLevel - 1) * 0.08 : 1;
+        const turboMult = boost ? 1.35 + (this.garage.turboLevel - 1) * 0.1 : 1;
         const maxSpd = spec.maxSpeed * engineMult * turboMult;
 
         if (boost && up) {
-          this.nitro = Math.max(0, this.nitro - (spec.isEV ? 12 : 22) * dt);
+          this.nitro = Math.max(0, this.nitro - (spec.isEV ? 12 : 20) * dt);
         } else {
-          this.nitro = Math.min(100, this.nitro + (spec.isEV ? 9 : 6) * dt);
+          this.nitro = Math.min(100, this.nitro + (spec.isEV ? 10 : 7) * dt);
         }
 
-        const accel = spec.accel * engineMult * (boost ? 1.65 : 1);
+        const accel = spec.accel * engineMult * (boost ? 1.72 : 1);
         if (up) {
           this.carSpeed += accel * dt;
         } else if (down) {
-          if (this.carSpeed > 1) this.carSpeed -= accel * 1.65 * dt;
-          else this.carSpeed -= accel * 0.72 * dt;
+          if (this.carSpeed > 1) this.carSpeed -= accel * 1.9 * dt;
+          else this.carSpeed -= accel * 0.85 * dt;
         } else {
-          // Rolling drag
-          this.carSpeed *= Math.exp(-1.55 * dt);
-          if (Math.abs(this.carSpeed) < 0.15) this.carSpeed = 0;
+          // Crisp arcade rolling drag
+          this.carSpeed *= Math.exp(-1.9 * dt);
+          if (Math.abs(this.carSpeed) < 0.2) this.carSpeed = 0;
         }
 
         if (handbrake) {
-          this.carSpeed *= Math.exp(-2.8 * dt);
+          this.carSpeed *= Math.exp(-3.2 * dt);
         }
 
-        this.carSpeed = THREE.MathUtils.clamp(this.carSpeed, -14, maxSpd);
+        this.carSpeed = THREE.MathUtils.clamp(this.carSpeed, -18, maxSpd);
 
-        // Steering
+        // Snappy arcade steering & grip
         const targetSteer = (left ? 1 : 0) - (right ? 1 : 0);
-        this.carSteer = THREE.MathUtils.damp(this.carSteer, targetSteer, 9.5, dt);
+        this.carSteer = THREE.MathUtils.damp(this.carSteer, targetSteer, 12.5, dt);
 
-        const tireGrip = 1 + (this.garage.tireLevel - 1) * 0.15;
-        const rainSlip = this.weather === 'monsoon' ? 0.78 : this.weather === 'night_rain' ? 0.88 : 1.0;
-        const speedTurnFactor = THREE.MathUtils.clamp(Math.abs(this.carSpeed) / 9, 0, 1);
+        const tireGrip = 1 + (this.garage.tireLevel - 1) * 0.18;
+        const rainSlip = this.weather === 'monsoon' ? 0.84 : this.weather === 'night_rain' ? 0.92 : 1.0;
+        const speedTurnFactor = THREE.MathUtils.clamp(Math.abs(this.carSpeed) / 7.5, 0, 1);
         const dirSign = this.carSpeed >= -0.2 ? 1 : -1;
-        const driftBonus = handbrake ? 1.48 : 1;
+        const driftBonus = handbrake ? 1.52 : 1;
         this.carYaw += this.carSteer * spec.handling * driftBonus * speedTurnFactor * dirSign * dt;
 
-        // Lateral drift feel
-        const targetLat = this.carSteer * Math.abs(this.carSpeed) * (handbrake ? 0.38 : 0.11 / (tireGrip * rainSlip));
-        this.carLateralVel = THREE.MathUtils.damp(this.carLateralVel, targetLat, handbrake ? 3.5 : 7.5, dt);
-        drifting = (handbrake || Math.abs(this.carLateralVel) > 2.2) && Math.abs(this.carSpeed) > 8;
+        // High-grip lateral control with clean drift slip on handbrake
+        const targetLat = this.carSteer * Math.abs(this.carSpeed) * (handbrake ? 0.34 : 0.08 / (tireGrip * rainSlip));
+        this.carLateralVel = THREE.MathUtils.damp(this.carLateralVel, targetLat, handbrake ? 4.0 : 10.5, dt);
+        drifting = (handbrake || Math.abs(this.carLateralVel) > 2.4) && Math.abs(this.carSpeed) > 10;
 
         // Forward vector (-Z in Three.js local space rotated by yaw)
         _fwd.set(-Math.sin(this.carYaw), 0, -Math.cos(this.carYaw));
@@ -1226,10 +1815,10 @@ export class KarachiGameEngine {
         }
       } else {
         // On-foot free roam movement
-        const up = this.keys.has('w') || this.keys.has('arrowup') || this.touchInput.throttle > 0.1;
+        const up = this.keys.has('w') || this.keys.has('arrowup') || this.touchInput.throttle;
         const down = this.keys.has('s') || this.keys.has('arrowdown') || this.touchInput.brake;
-        const left = this.keys.has('a') || this.keys.has('arrowleft') || this.touchInput.steer < -0.15;
-        const right = this.keys.has('d') || this.keys.has('arrowright') || this.touchInput.steer > 0.15;
+        const left = this.keys.has('a') || this.keys.has('arrowleft') || this.touchInput.steerLeft;
+        const right = this.keys.has('d') || this.keys.has('arrowright') || this.touchInput.steerRight;
 
         const move = (up ? 1 : 0) - (down ? 1 : 0);
         const turn = (left ? 1 : 0) - (right ? 1 : 0);
@@ -1332,7 +1921,7 @@ export class KarachiGameEngine {
 
     const targetFov = 58 + speedRatio * 14;
     this.camFov = THREE.MathUtils.damp(this.camFov, targetFov, 5.5, dt);
-    if (Math.abs(this.camera.fov - this.camFov) > 0.05) {
+    if (Math.abs(this.camera.fov - this.camFov) > 0.15) {
       this.camera.fov = this.camFov;
       this.camera.updateProjectionMatrix();
     }
@@ -1362,8 +1951,11 @@ export class KarachiGameEngine {
       _camDesired.y += (Math.random() - 0.5) * this.shakeStrength * 0.6;
     }
 
-    this.camera.position.lerp(_camDesired, 1 - Math.exp(-7.5 * dt));
-    this.camera.lookAt(_camTarget);
+    // Frame-rate independent exponential camera damping (zero jitter on 60/120/144Hz)
+    const camSmooth = 1 - Math.exp(-10 * dt);
+    this.camera.position.lerp(_camDesired, camSmooth);
+    _camLookCurrent.lerp(_camTarget, camSmooth);
+    this.camera.lookAt(_camLookCurrent);
   }
 
   private stepTraffic(dt: number) {
@@ -1419,6 +2011,11 @@ export class KarachiGameEngine {
       ag.rig.root.position.set(ag.x, 0, ag.z);
       ag.rig.root.rotation.y = ag.yaw;
 
+      // Distance culling: hide vehicles beyond 180 units (zero-allocation squared check)
+      const camDx = ag.x - px;
+      const camDz = ag.z - pz;
+      ag.rig.root.visible = camDx * camDx + camDz * camDz <= _CULL_TRAFFIC_SQ;
+
       // Player vs Traffic collision
       if (this.phase === 'playing' && this.inVehicle && ag.hitCooldown <= 0) {
         const d = Math.hypot(this.carX - ag.x, this.carZ - ag.z);
@@ -1441,10 +2038,17 @@ export class KarachiGameEngine {
   }
 
   private stepPedestrians(dt: number) {
+    const px = this.inVehicle ? this.carX : this.footX;
+    const pz = this.inVehicle ? this.carZ : this.footZ;
     for (const p of this.peds) {
       p.z += p.dir * p.speed * dt;
       if (p.z > p.maxZ) p.dir = -1;
       if (p.z < p.minZ) p.dir = 1;
+      const dx = p.x - px;
+      const dz = p.z - pz;
+      const visible = dx * dx + dz * dz <= _CULL_PED_SQ;
+      p.rig.root.visible = visible;
+      if (!visible) continue;
       p.rig.root.position.set(p.x, 0.22, p.z);
       p.rig.root.rotation.y = p.dir === -1 ? 0 : Math.PI;
       this.animateWalk(p.rig, this.elapsed * 5.2 + p.phase);
@@ -1545,6 +2149,16 @@ export class KarachiGameEngine {
       messages: this.messages,
       statusToast: this.statusToast,
       clockText,
+      customModelName: this.customModelName,
+      customModelRotDeg: this.customModelRotDeg,
+      customModelScale: this.customModelScale,
+      customCharName: this.customCharName,
+      customCharRotDeg: this.customCharRotDeg,
+      customCharScale: this.customCharScale,
+      activeCustomCarId: this.activeCustomCarId,
+      activeCustomCharId: this.activeCustomCharId,
+      savedAssets: this.savedAssets,
+      introProgress: Math.min(1, this.splashTimer / this.splashDuration),
     });
   }
 
@@ -1555,6 +2169,15 @@ export class KarachiGameEngine {
     window.removeEventListener('resize', this.handleResize);
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
+    if (this.customModelUrl) {
+      URL.revokeObjectURL(this.customModelUrl);
+      this.customModelUrl = null;
+    }
+    if (this.customCharUrl) {
+      URL.revokeObjectURL(this.customCharUrl);
+      this.customCharUrl = null;
+    }
+    this.dracoLoader.dispose();
     this.audio.dispose();
     this.textures.dispose();
     this.renderer.dispose();

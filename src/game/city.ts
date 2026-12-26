@@ -2,17 +2,25 @@ import * as THREE from 'three';
 import type { TextureBundle } from './textures';
 import type { BuildingCollider, GameLandmark } from './types';
 
+export interface CullableEntry {
+  obj: THREE.Object3D;
+  x: number;
+  z: number;
+  maxDistSq: number;
+}
+
 export interface CityBuildResult {
   group: THREE.Group;
   colliders: BuildingCollider[];
   landmarks: GameLandmark[];
   roads: { x1: number; z1: number; x2: number; z2: number; w: number }[];
-  roadMat: THREE.MeshStandardMaterial;
+  roadMat: THREE.MeshLambertMaterial;
   landmarkMeshes: Map<string, THREE.Group>;
   stringBulbMat: THREE.MeshBasicMaterial;
   streetLightGlows: THREE.MeshBasicMaterial[];
   seaMesh: THREE.Mesh;
   skyDome: THREE.Mesh;
+  cullableObjects: CullableEntry[];
 }
 
 export const CITY_ROADS: { x1: number; z1: number; x2: number; z2: number; w: number }[] = [
@@ -32,129 +40,81 @@ export const CITY_LANDMARKS: GameLandmark[] = [
   { id: 'lm_safe', type: 'safehouse', name: 'Sea View Safehouse', x: 130, z: 95, radius: 12 },
 ];
 
+// Build-time scratch math objects (zero runtime allocations)
+const _mat4 = new THREE.Matrix4();
+const _quat = new THREE.Quaternion();
+const _pos = new THREE.Vector3();
+const _scale = new THREE.Vector3();
+const _euler = new THREE.Euler();
+
+const CULL_DIST_SQ = 180 * 180;
+const TOWER_CULL_DIST_SQ = 420 * 420;
+
 function collectFestoonStringLights(
-  parent: THREE.Group,
   zPos: number,
   spanX: number,
   height: number,
   bulbMatrices: THREE.Matrix4[],
-  wireMat: THREE.LineBasicMaterial,
+  wireVerts: number[],
   offsetX = 0,
   offsetZ = 0,
   rotated = false
 ) {
-  const pts: THREE.Vector3[] = [];
-  const segs = 10;
+  const segs = 8;
+  let prevX = 0;
+  let prevY = 0;
+  let prevZ = 0;
   for (let i = 0; i <= segs; i++) {
     const t = i / segs;
     const localX = -spanX / 2 + t * spanX;
     const sag = Math.sin(t * Math.PI) * 1.45;
     const y = height - sag;
-    pts.push(new THREE.Vector3(localX, y, rotated ? 0 : zPos));
+    const wx = rotated ? offsetX : localX;
+    const wz = rotated ? offsetZ + localX : zPos;
+
+    if (i > 0) {
+      wireVerts.push(prevX, prevY, prevZ, wx, y, wz);
+    }
+    prevX = wx;
+    prevY = y;
+    prevZ = wz;
+
     if (i > 0 && i < segs) {
       const m = new THREE.Matrix4();
-      const wx = rotated ? offsetX : localX;
-      const wz = rotated ? offsetZ + localX : zPos;
       m.makeTranslation(wx, y - 0.14, wz);
       bulbMatrices.push(m);
     }
   }
-  const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), wireMat);
-  if (rotated) {
-    line.position.set(offsetX, 0, offsetZ);
-    line.rotation.y = Math.PI / 2;
-  }
-  parent.add(line);
 }
 
-function addStreetLamp(
+interface ThelaSharedAssets {
+  wood: THREE.Material;
+  tarp: THREE.Material;
+  metal: THREE.Material;
+  glass: THREE.Material;
+  lampMat: THREE.Material;
+  wheelGeo: THREE.BufferGeometry;
+  poleGeo: THREE.BufferGeometry;
+  lampGeo: THREE.BufferGeometry;
+}
+
+function addThelaCart(
   parent: THREE.Group,
   x: number,
   z: number,
-  sideDir: number,
-  poleMat: THREE.Material,
-  glowMat: THREE.MeshBasicMaterial,
+  rotY: number,
   haloMat: THREE.SpriteMaterial,
-  wetPoolWarmTex: THREE.Texture,
-  withExtras: boolean
+  assets: ThelaSharedAssets,
+  cullables: CullableEntry[]
 ) {
   const g = new THREE.Group();
   g.position.set(x, 0, z);
-  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.14, 8.6, 6), poleMat);
-  pole.position.y = 4.3;
-  const arm = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.11, 0.12), poleMat);
-  arm.position.set(sideDir * 1.2, 8.45, 0);
-  const lamp = new THREE.Mesh(new THREE.BoxGeometry(0.85, 0.14, 0.36), glowMat);
-  lamp.position.set(sideDir * 2.25, 8.32, 0);
-  g.add(pole, arm, lamp);
-
-  if (withExtras) {
-    const halo = new THREE.Sprite(haloMat);
-    halo.position.set(sideDir * 2.25, 8.15, 0);
-    halo.scale.set(5.2, 5.2, 1);
-
-    const puddle = new THREE.Mesh(
-      new THREE.PlaneGeometry(11.0, 15.0),
-      new THREE.MeshBasicMaterial({
-        map: wetPoolWarmTex,
-        transparent: true,
-        opacity: 0.42,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      })
-    );
-    puddle.rotation.x = -Math.PI / 2;
-    puddle.position.set(sideDir * 3.8, 0.055, 0);
-    g.add(halo, puddle);
-  }
-  parent.add(g);
-}
-
-function addPalmTree(parent: THREE.Group, x: number, z: number, scale = 1) {
-  const g = new THREE.Group();
-  g.position.set(x, 0, z);
-  g.scale.setScalar(scale);
-
-  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x56412f, roughness: 0.92 });
-  const leafMat = new THREE.MeshStandardMaterial({
-    color: 0x204d2d,
-    roughness: 0.85,
-    side: THREE.DoubleSide,
-  });
-
-  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.32, 6.6, 8), trunkMat);
-  trunk.position.y = 3.3;
-  trunk.rotation.z = 0.08;
-  trunk.castShadow = true;
-  g.add(trunk);
-
-  for (let i = 0; i < 7; i++) {
-    const angle = (i / 7) * Math.PI * 2;
-    const frond = new THREE.Mesh(new THREE.ConeGeometry(0.58, 3.4, 4), leafMat);
-    frond.position.set(Math.cos(angle) * 1.2 + 0.25, 6.45, Math.sin(angle) * 1.2);
-    frond.rotation.z = Math.cos(angle) * 1.2;
-    frond.rotation.x = Math.sin(angle) * 1.2;
-    g.add(frond);
-  }
-  parent.add(g);
-}
-
-function addThelaCart(parent: THREE.Group, x: number, z: number, rotY = 0, haloMat: THREE.SpriteMaterial) {
-  const g = new THREE.Group();
-  g.position.set(x, 0, z);
   g.rotation.y = rotY;
-  const wood = new THREE.MeshStandardMaterial({ color: 0x6b472a, roughness: 0.9 });
-  const tarp = new THREE.MeshStandardMaterial({ color: 0xb83726, roughness: 0.82 });
-  const metal = new THREE.MeshStandardMaterial({ color: 0x9aa4b2, metalness: 0.7, roughness: 0.35 });
-  const body = new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.86, 2.08), wood);
+  const body = new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.86, 2.08), assets.wood);
   body.position.y = 0.74;
-  // Glass display counter + stacked fruit/snack boxes
-  const glass = new THREE.Mesh(
-    new THREE.BoxGeometry(0.9, 0.44, 1.45),
-    new THREE.MeshPhysicalMaterial({ color: 0xffe4b8, transparent: true, opacity: 0.52, roughness: 0.1 })
-  );
+  const glass = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.44, 1.45), assets.glass);
   glass.position.set(0, 1.38, 0);
-  const top = new THREE.Mesh(new THREE.BoxGeometry(1.48, 0.1, 2.28), tarp);
+  const top = new THREE.Mesh(new THREE.BoxGeometry(1.48, 0.1, 2.28), assets.tarp);
   top.position.y = 2.12;
   [
     [-0.58, -0.94],
@@ -162,29 +122,30 @@ function addThelaCart(parent: THREE.Group, x: number, z: number, rotY = 0, haloM
     [-0.58, 0.94],
     [0.58, 0.94],
   ].forEach(([px, pz]) => {
-    const p = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 1.02, 5), metal);
+    const p = new THREE.Mesh(assets.poleGeo, assets.metal);
     p.position.set(px, 1.6, pz);
     g.add(p);
   });
-  const warmLamp = new THREE.Mesh(
-    new THREE.SphereGeometry(0.11, 6, 6),
-    new THREE.MeshBasicMaterial({ color: 0xffe49e })
-  );
+  const warmLamp = new THREE.Mesh(assets.lampGeo, assets.lampMat);
   warmLamp.position.set(0, 1.94, 0);
   const glow = new THREE.Sprite(haloMat);
   glow.position.set(0, 1.94, 0);
-  glow.scale.set(2.4, 2.4, 1);
+  glow.scale.set(2.3, 2.3, 1);
 
-  // Two cart wheels
-  const wheelGeo = new THREE.CylinderGeometry(0.32, 0.32, 0.08, 12).rotateZ(Math.PI / 2);
   [-0.64, 0.64].forEach((wx) => {
-    const w = new THREE.Mesh(wheelGeo, metal);
+    const w = new THREE.Mesh(assets.wheelGeo, assets.metal);
     w.position.set(wx, 0.32, 0.2);
     g.add(w);
   });
 
   g.add(body, glass, top, warmLamp, glow);
+  g.traverse((o) => {
+    o.castShadow = false;
+    o.receiveShadow = false;
+    o.frustumCulled = true;
+  });
   parent.add(g);
+  cullables.push({ obj: g, x, z, maxDistSq: CULL_DIST_SQ });
 }
 
 export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
@@ -192,59 +153,56 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
   const colliders: BuildingCollider[] = [];
   const landmarkMeshes = new Map<string, THREE.Group>();
   const streetLightGlows: THREE.MeshBasicMaterial[] = [];
+  const cullableObjects: CullableEntry[] = [];
 
-  // Atmospheric gradient Night Sky Dome (deep navy -> glowing Karachi city haze)
+  // Atmospheric gradient Night Sky Dome (low-poly sphere, no shadows)
   const skyDome = new THREE.Mesh(
-    new THREE.SphereGeometry(520, 28, 18),
+    new THREE.SphereGeometry(520, 14, 8),
     new THREE.MeshBasicMaterial({
       map: textures.skyDome,
       side: THREE.BackSide,
       fog: false,
     })
   );
+  skyDome.castShadow = false;
+  skyDome.receiveShadow = false;
   group.add(skyDome);
 
-  // Extended urban ground
+  // Extended urban ground (receives only the player's 1024x1024 PCFSoft shadow)
   const ground = new THREE.Mesh(
     new THREE.PlaneGeometry(1400, 1400),
-    new THREE.MeshStandardMaterial({ color: 0x16191f, roughness: 0.85, metalness: 0.1 })
+    new THREE.MeshLambertMaterial({ color: 0x16191f })
   );
   ground.rotation.x = -Math.PI / 2;
   ground.position.y = 0;
+  ground.castShadow = false;
   ground.receiveShadow = true;
   group.add(ground);
 
   // Clifton Beach sand strip & Arabian Sea
   const sand = new THREE.Mesh(
     new THREE.PlaneGeometry(1400, 75),
-    new THREE.MeshStandardMaterial({ color: 0x4f4536, roughness: 0.95 })
+    new THREE.MeshLambertMaterial({ color: 0x4f4536 })
   );
   sand.rotation.x = -Math.PI / 2;
   sand.position.set(0, 0.015, 152);
+  sand.castShadow = false;
+  sand.receiveShadow = false;
   group.add(sand);
 
   const seaMesh = new THREE.Mesh(
     new THREE.PlaneGeometry(1400, 520),
-    new THREE.MeshPhysicalMaterial({
-      color: 0x071426,
-      roughness: 0.12,
-      metalness: 0.55,
-      clearcoat: 1,
-    })
+    new THREE.MeshLambertMaterial({ color: 0x0a1c33 })
   );
   seaMesh.rotation.x = -Math.PI / 2;
   seaMesh.position.set(0, -0.05, 440);
+  seaMesh.castShadow = false;
+  seaMesh.receiveShadow = false;
   group.add(seaMesh);
 
-  // Ultra-realistic Wet Asphalt Road with Bump & Mirror-Puddle Roughness Map!
-  const roadMat = new THREE.MeshStandardMaterial({
+  // Wet Asphalt Road (receives player shadow cleanly)
+  const roadMat = new THREE.MeshLambertMaterial({
     map: textures.roadAlbedo,
-    roughnessMap: textures.roadRoughness,
-    bumpMap: textures.roadBump,
-    bumpScale: 0.035,
-    roughness: 0.42,
-    metalness: 0.36,
-    envMapIntensity: 1.4,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
@@ -259,25 +217,41 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
     roadMesh.rotation.x = -Math.PI / 2;
     roadMesh.rotation.z = angle;
     roadMesh.position.set((r.x1 + r.x2) / 2, 0.04, (r.z1 + r.z2) / 2);
+    roadMesh.castShadow = false;
     roadMesh.receiveShadow = true;
     group.add(roadMesh);
   }
 
   // Sidewalks lining Shahrah-e-Faisal
-  const sidewalkMat = new THREE.MeshStandardMaterial({
+  const sidewalkMat = new THREE.MeshLambertMaterial({
     map: textures.sidewalkAlbedo,
-    roughness: 0.65,
-    metalness: 0.12,
   });
   [-13.5, 13.5].forEach((x) => {
     const sw = new THREE.Mesh(new THREE.BoxGeometry(7, 0.24, 340), sidewalkMat);
     sw.position.set(x, 0.12, -50);
-    sw.receiveShadow = true;
+    sw.castShadow = false;
+    sw.receiveShadow = false;
     group.add(sw);
   });
 
-  const acMat = new THREE.MeshStandardMaterial({ color: 0x727880, roughness: 0.62, metalness: 0.35 });
-  const signPostMat = new THREE.MeshStandardMaterial({ color: 0x1c2028, roughness: 0.5, metalness: 0.72 });
+  // Shared materials & InstancedMesh collectors (keeps draw calls well under 100!)
+  const acMat = new THREE.MeshLambertMaterial({ color: 0x727880 });
+  const signPostMat = new THREE.MeshLambertMaterial({ color: 0x1c2028 });
+  const shopFrameMat = new THREE.MeshLambertMaterial({ color: 0x161920 });
+  const sharedRoofMat = new THREE.MeshLambertMaterial({ color: 0x202329 });
+  const redBeaconMat = new THREE.MeshBasicMaterial({ color: 0xff2b3a });
+
+  const unitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+  const acMatrices: THREE.Matrix4[] = [];
+  const parapetMatrices: THREE.Matrix4[] = [];
+  const antennaMatrices: THREE.Matrix4[] = [];
+  const beaconMatrices: THREE.Matrix4[] = [];
+  const lampPoleMatrices: THREE.Matrix4[] = [];
+  const lampArmMatrices: THREE.Matrix4[] = [];
+  const lampHeadMatrices: THREE.Matrix4[] = [];
+  const palmTrunkMatrices: THREE.Matrix4[] = [];
+  const palmFrondMatrices: THREE.Matrix4[] = [];
+
   const haloMatWarm = new THREE.SpriteMaterial({
     map: textures.bulbHalo,
     color: 0xffd078,
@@ -294,6 +268,35 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
     blending: THREE.AdditiveBlending,
     opacity: 0.52,
   });
+  const puddleMatWarm = new THREE.MeshBasicMaterial({
+    map: textures.wetPoolWarm,
+    transparent: true,
+    opacity: 0.48,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+  const puddleMatCool = new THREE.MeshBasicMaterial({
+    map: textures.wetPoolCool,
+    transparent: true,
+    opacity: 0.42,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+
+  // Cache 1 shared material per facade texture
+  const facadeMatCache = new Map<THREE.Texture, THREE.MeshLambertMaterial>();
+  const getFacadeMat = (tex: THREE.Texture, isTower: boolean) => {
+    const existing = facadeMatCache.get(tex);
+    if (existing) return existing;
+    const mat = new THREE.MeshLambertMaterial({
+      map: tex,
+      emissive: new THREE.Color(isTower ? 0x223659 : 0x1a1510),
+      emissiveMap: tex,
+      emissiveIntensity: isTower ? 0.92 : 0.48,
+    });
+    facadeMatCache.set(tex, mat);
+    return mat;
+  };
 
   const addBuilding = (
     x: number,
@@ -305,42 +308,43 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
     skipCollider = false,
     isTower = false
   ) => {
-    const bMat = new THREE.MeshStandardMaterial({
-      map: facadeTex,
-      roughness: isTower ? 0.35 : 0.76,
-      metalness: isTower ? 0.55 : 0.1,
-      emissive: new THREE.Color(isTower ? 0x1b2d4a : 0x14110e),
-      emissiveMap: facadeTex,
-      emissiveIntensity: isTower ? 0.85 : 0.42,
-    });
-    const roofMat = new THREE.MeshStandardMaterial({ color: 0x202329, roughness: 0.9 });
-    const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), [
+    const bMat = getFacadeMat(facadeTex, isTower);
+    const mesh = new THREE.Mesh(unitBoxGeo, [
       bMat,
       bMat,
-      roofMat,
-      roofMat,
+      sharedRoofMat,
+      sharedRoofMat,
       bMat,
       bMat,
     ]);
+    mesh.scale.set(w, h, d);
     mesh.position.set(x, h / 2, z);
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    mesh.frustumCulled = true;
     group.add(mesh);
 
-    const parapet = new THREE.Mesh(new THREE.BoxGeometry(w + 0.35, 0.55, d + 0.35), roofMat);
-    parapet.position.set(x, h + 0.28, z);
-    group.add(parapet);
+    cullableObjects.push({
+      obj: mesh,
+      x,
+      z,
+      maxDistSq: isTower ? TOWER_CULL_DIST_SQ : CULL_DIST_SQ,
+    });
+
+    // Parapet queued into single InstancedMesh
+    _pos.set(x, h + 0.28, z);
+    _quat.identity();
+    _scale.set(w + 0.35, 0.55, d + 0.35);
+    const pm = new THREE.Matrix4().compose(_pos, _quat, _scale);
+    parapetMatrices.push(pm);
 
     if (isTower) {
-      // Aviation warning red beacon atop skyscraper
-      const redOrb = new THREE.Mesh(
-        new THREE.SphereGeometry(0.45, 6, 6),
-        new THREE.MeshBasicMaterial({ color: 0xff2b3a })
-      );
-      redOrb.position.set(x, h + 3.2, z);
-      const antenna = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.2, 3.0, 5), signPostMat);
-      antenna.position.set(x, h + 1.5, z);
-      group.add(antenna, redOrb);
+      _pos.set(x, h + 1.5, z);
+      _scale.set(1, 1, 1);
+      antennaMatrices.push(new THREE.Matrix4().compose(_pos, _quat, _scale));
+
+      _pos.set(x, h + 3.2, z);
+      beaconMatrices.push(new THREE.Matrix4().compose(_pos, _quat, _scale));
     }
 
     if (!skipCollider) {
@@ -357,7 +361,15 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
     }
   };
 
-  // Backlit Shopfront Signboard + Optional Awning + Wet Road Reflection Pool
+  const awningMatCache = new Map<THREE.Texture, THREE.MeshLambertMaterial>();
+  const getAwningMat = (tex: THREE.Texture) => {
+    const ex = awningMatCache.get(tex);
+    if (ex) return ex;
+    const mat = new THREE.MeshLambertMaterial({ map: tex });
+    awningMatCache.set(tex, mat);
+    return mat;
+  };
+
   const addShopFront = (
     tex: THREE.Texture,
     x: number,
@@ -367,17 +379,14 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
     h: number,
     rotY: number,
     awningTex: THREE.Texture | null,
-    isWarm: boolean
+    isWarm: boolean,
+    withPool = false
   ) => {
     const fg = new THREE.Group();
     fg.position.set(x, y, z);
     fg.rotation.y = rotY;
 
-    // Backlit glowing metal lightbox frame
-    const frame = new THREE.Mesh(
-      new THREE.BoxGeometry(w + 0.2, h + 0.2, 0.22),
-      new THREE.MeshStandardMaterial({ color: 0x161920, roughness: 0.6 })
-    );
+    const frame = new THREE.Mesh(new THREE.BoxGeometry(w + 0.2, h + 0.2, 0.22), shopFrameMat);
     const face = new THREE.Mesh(
       new THREE.PlaneGeometry(w, h),
       new THREE.MeshBasicMaterial({ map: tex })
@@ -388,29 +397,33 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
     if (awningTex) {
       const awning = new THREE.Mesh(
         new THREE.BoxGeometry(w + 0.4, 0.1, 2.35),
-        new THREE.MeshStandardMaterial({ map: awningTex, roughness: 0.85 })
+        getAwningMat(awningTex)
       );
       awning.position.set(0, -1.25, 1.15);
       awning.rotation.x = 0.28;
       fg.add(awning);
     }
+    fg.traverse((o) => {
+      o.castShadow = false;
+      o.receiveShadow = false;
+      o.frustumCulled = true;
+    });
     group.add(fg);
+    cullableObjects.push({ obj: fg, x, z, maxDistSq: CULL_DIST_SQ });
 
-    // Subtle colored light splash reflected across the wet street puddles!
-    const roadX = x > 0 ? x - 6.5 : x + 6.5;
-    const pool = new THREE.Mesh(
-      new THREE.PlaneGeometry(9.5, 12.5),
-      new THREE.MeshBasicMaterial({
-        map: isWarm ? textures.wetPoolWarm : textures.wetPoolCool,
-        transparent: true,
-        opacity: isWarm ? 0.56 : 0.46,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      })
-    );
-    pool.rotation.x = -Math.PI / 2;
-    pool.position.set(roadX, 0.056, z);
-    group.add(pool);
+    if (withPool) {
+      const roadX = x > 0 ? x - 6.5 : x + 6.5;
+      const pool = new THREE.Mesh(
+        new THREE.PlaneGeometry(10, 13),
+        isWarm ? puddleMatWarm : puddleMatCool
+      );
+      pool.rotation.x = -Math.PI / 2;
+      pool.position.set(roadX, 0.056, z);
+      pool.castShadow = false;
+      pool.receiveShadow = false;
+      group.add(pool);
+      cullableObjects.push({ obj: pool, x: roadX, z, maxDistSq: CULL_DIST_SQ });
+    }
   };
 
   // --- HERO SHAHRAH-E-FAISAL CORRIDOR ---
@@ -421,11 +434,11 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
     const h = 15 + (i % 3) * 5;
     const x = -22.5;
     addBuilding(x, z, 13, h, 16, textures.buildingFacades[i % textures.buildingFacades.length]);
-    // AC units + piping detail
     [5.2, 8.6].forEach((ay, k) => {
-      const ac = new THREE.Mesh(new THREE.BoxGeometry(0.65, 0.72, 1.08), acMat);
-      ac.position.set(x + 6.75, ay, z + (k === 0 ? 3.2 : -3.0));
-      group.add(ac);
+      _pos.set(x + 6.75, ay, z + (k === 0 ? 3.2 : -3.0));
+      _quat.identity();
+      _scale.set(0.65, 0.72, 1.08);
+      acMatrices.push(new THREE.Matrix4().compose(_pos, _quat, _scale));
     });
   });
 
@@ -434,99 +447,160 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
     const x = 22.5;
     addBuilding(x, z, 13, h, 16, textures.buildingFacades[(i + 2) % textures.buildingFacades.length]);
     [5.6, 9.2].forEach((ay, k) => {
-      const ac = new THREE.Mesh(new THREE.BoxGeometry(0.65, 0.72, 1.08), acMat);
-      ac.position.set(x - 6.75, ay, z + (k === 0 ? -2.8 : 3.2));
-      group.add(ac);
+      _pos.set(x - 6.75, ay, z + (k === 0 ? -2.8 : 3.2));
+      _quat.identity();
+      _scale.set(0.65, 0.72, 1.08);
+      acMatrices.push(new THREE.Matrix4().compose(_pos, _quat, _scale));
     });
   });
 
-  // Exact iconic glowing shopfronts matching the user's screenshot!
-  addShopFront(textures.shopSigns.shahrah, -15.9, 4.1, 1.5, 6.6, 2.1, Math.PI / 2, textures.awningStripesBlue, false);
-  addShopFront(textures.shopSigns.chai, -15.9, 4.1, -6.5, 6.4, 2.1, Math.PI / 2, textures.awningStripesOrange, true);
-  addShopFront(textures.shopSigns.mobile, -15.9, 4.1, -14.2, 5.8, 2.0, Math.PI / 2, textures.awningStripesBlue, false);
-  addShopFront(textures.shopSigns.biryani, -15.9, 4.1, -24.5, 6.4, 2.1, Math.PI / 2, textures.awningStripesRed, true);
+  // Iconic glowing shopfronts
+  addShopFront(textures.shopSigns.shahrah, -15.9, 4.1, 1.5, 6.6, 2.1, Math.PI / 2, textures.awningStripesBlue, false, true);
+  addShopFront(textures.shopSigns.chai, -15.9, 4.1, -6.5, 6.4, 2.1, Math.PI / 2, textures.awningStripesOrange, true, true);
+  addShopFront(textures.shopSigns.mobile, -15.9, 4.1, -14.2, 5.8, 2.0, Math.PI / 2, textures.awningStripesBlue, false, false);
+  addShopFront(textures.shopSigns.biryani, -15.9, 4.1, -24.5, 6.4, 2.1, Math.PI / 2, textures.awningStripesRed, true, false);
 
-  addShopFront(textures.shopSigns.supermart, 15.9, 4.1, -5.5, 6.6, 2.1, -Math.PI / 2, textures.awningStripesRed, true);
-  addShopFront(textures.shopSigns.mobile, 15.9, 4.1, -16.5, 5.6, 1.9, -Math.PI / 2, textures.awningStripesBlue, false);
-  addShopFront(textures.shopSigns.garage, 15.9, 4.2, -56, 7.2, 2.2, -Math.PI / 2, textures.awningStripesOrange, true);
-  addShopFront(textures.shopSigns.ev, 15.9, 4.2, -132, 7.0, 2.2, -Math.PI / 2, null, false);
+  addShopFront(textures.shopSigns.supermart, 15.9, 4.1, -5.5, 6.6, 2.1, -Math.PI / 2, textures.awningStripesRed, true, true);
+  addShopFront(textures.shopSigns.mobile, 15.9, 4.1, -16.5, 5.6, 1.9, -Math.PI / 2, textures.awningStripesBlue, false, false);
+  addShopFront(textures.shopSigns.garage, 15.9, 4.2, -56, 7.2, 2.2, -Math.PI / 2, textures.awningStripesOrange, true, false);
+  addShopFront(textures.shopSigns.ev, 15.9, 4.2, -132, 7.0, 2.2, -Math.PI / 2, null, false, false);
 
   // Port Road overhead gantry
   const portSignG = new THREE.Group();
   portSignG.position.set(0, 0, -150);
-  const gPoleL = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.3, 9.0, 8), signPostMat);
+  const gPoleL = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.3, 9.0, 5), signPostMat);
   gPoleL.position.set(-10.5, 4.5, 0);
   const gPoleR = gPoleL.clone();
   gPoleR.position.x = 10.5;
   const gBar = new THREE.Mesh(new THREE.BoxGeometry(22, 0.36, 0.36), signPostMat);
   gBar.position.set(0, 8.7, 0);
-  portSignG.add(gPoleL, gPoleR, gBar);
   const pFace = new THREE.Mesh(
     new THREE.PlaneGeometry(9.8, 2.7),
     new THREE.MeshBasicMaterial({ map: textures.shopSigns.port })
   );
   pFace.position.set(0, 8.9, 0.25);
-  portSignG.add(pFace);
+  portSignG.add(gPoleL, gPoleR, gBar, pFace);
+  portSignG.traverse((o) => {
+    o.castShadow = false;
+    o.receiveShadow = false;
+    o.frustumCulled = true;
+  });
   group.add(portSignG);
+  cullableObjects.push({ obj: portSignG, x: 0, z: -150, maxDistSq: CULL_DIST_SQ });
 
-  // Batched InstancedMesh for ALL warm Edison string lights (1 draw call instead of 200+!)
+  // Merged LineSegments for ALL festoon wires (1 draw call) + InstancedMesh for ALL bulbs (1 draw call)
   const stringBulbMat = new THREE.MeshBasicMaterial({ color: 0xffe4a0 });
   const wireMat = new THREE.LineBasicMaterial({ color: 0x161920 });
   const bulbMatrices: THREE.Matrix4[] = [];
+  const wireVerts: number[] = [];
   for (let z = 14; z >= -142; z -= 14) {
-    collectFestoonStringLights(group, z, 31, 9.2 - (z % 2 === 0 ? 0 : 0.4), bulbMatrices, wireMat);
+    collectFestoonStringLights(z, 31, 9.2 - (z % 2 === 0 ? 0 : 0.4), bulbMatrices, wireVerts);
   }
   for (let x = -28; x >= -145; x -= 18) {
-    collectFestoonStringLights(group, 0, 18, 7.8, bulbMatrices, wireMat, x, -162, true);
+    collectFestoonStringLights(0, 18, 7.8, bulbMatrices, wireVerts, x, -162, true);
   }
-  const bulbGeo = new THREE.SphereGeometry(0.14, 5, 4);
+  const wireGeo = new THREE.BufferGeometry();
+  wireGeo.setAttribute('position', new THREE.Float32BufferAttribute(wireVerts, 3));
+  const wireLines = new THREE.LineSegments(wireGeo, wireMat);
+  wireLines.frustumCulled = true;
+  group.add(wireLines);
+
+  const bulbGeo = new THREE.SphereGeometry(0.14, 4, 3);
   const bulbInst = new THREE.InstancedMesh(bulbGeo, stringBulbMat, bulbMatrices.length);
   bulbMatrices.forEach((m, idx) => bulbInst.setMatrixAt(idx, m));
   bulbInst.instanceMatrix.needsUpdate = true;
   bulbInst.computeBoundingSphere();
+  bulbInst.castShadow = false;
+  bulbInst.receiveShadow = false;
   group.add(bulbInst);
 
-  // Street lamps (halos & puddle reflections concentrated along hero vista to save fill-rate!)
+  // Instanced Street Lamps (3 draw calls total instead of ~45!)
   const lampGlowMat = new THREE.MeshBasicMaterial({ color: 0xffe09c });
   streetLightGlows.push(lampGlowMat);
+  const queueLamp = (x: number, z: number, sideDir: number, withHalo: boolean, withPuddle: boolean) => {
+    _quat.identity();
+    _pos.set(x, 4.3, z);
+    _scale.set(1, 1, 1);
+    lampPoleMatrices.push(new THREE.Matrix4().compose(_pos, _quat, _scale));
+
+    _pos.set(x + sideDir * 1.2, 8.45, z);
+    lampArmMatrices.push(new THREE.Matrix4().compose(_pos, _quat, _scale));
+
+    _pos.set(x + sideDir * 2.25, 8.32, z);
+    lampHeadMatrices.push(new THREE.Matrix4().compose(_pos, _quat, _scale));
+
+    if (withHalo) {
+      const halo = new THREE.Sprite(haloMatWarm);
+      halo.position.set(x + sideDir * 2.25, 8.15, z);
+      halo.scale.set(5.0, 5.0, 1);
+      group.add(halo);
+      cullableObjects.push({ obj: halo, x, z, maxDistSq: CULL_DIST_SQ });
+    }
+    if (withPuddle) {
+      const puddle = new THREE.Mesh(new THREE.PlaneGeometry(10.5, 14.0), puddleMatWarm);
+      puddle.rotation.x = -Math.PI / 2;
+      puddle.position.set(x + sideDir * 3.8, 0.055, z);
+      puddle.castShadow = false;
+      puddle.receiveShadow = false;
+      group.add(puddle);
+      cullableObjects.push({ obj: puddle, x, z, maxDistSq: CULL_DIST_SQ });
+    }
+  };
   for (let z = 20; z >= -190; z -= 28) {
-    const heroZone = z >= -95;
-    addStreetLamp(group, -11.2, z, 1, signPostMat, lampGlowMat, haloMatWarm, textures.wetPoolWarm, heroZone);
-    addStreetLamp(group, 11.2, z - 14, -1, signPostMat, lampGlowMat, haloMatWarm, textures.wetPoolWarm, heroZone);
+    const heroHalo = z >= -70;
+    const heroPuddle = z === 20 || z === -8 || z === -36;
+    queueLamp(-11.2, z, 1, heroHalo, heroPuddle);
+    queueLamp(11.2, z - 14, -1, heroHalo, false);
   }
 
-  // Street food thela carts with hanging lanterns
-  addThelaCart(group, -12.4, -10.5, Math.PI / 2, haloMatWarm);
-  addThelaCart(group, 12.4, -12.5, -Math.PI / 2, haloMatWarm);
-  addThelaCart(group, -12.4, -66, Math.PI / 2, haloMatWarm);
+  // Street food thela carts with shared assets
+  const thelaAssets: ThelaSharedAssets = {
+    wood: new THREE.MeshLambertMaterial({ color: 0x6b472a }),
+    tarp: new THREE.MeshLambertMaterial({ color: 0xb83726 }),
+    metal: new THREE.MeshLambertMaterial({ color: 0x9aa4b2 }),
+    glass: new THREE.MeshLambertMaterial({ color: 0xffe4b8, transparent: true, opacity: 0.52 }),
+    lampMat: new THREE.MeshBasicMaterial({ color: 0xffe49e }),
+    wheelGeo: new THREE.CylinderGeometry(0.32, 0.32, 0.08, 8).rotateZ(Math.PI / 2),
+    poleGeo: new THREE.CylinderGeometry(0.03, 0.03, 1.02, 4),
+    lampGeo: new THREE.SphereGeometry(0.11, 5, 4),
+  };
+  addThelaCart(group, -12.4, -10.5, Math.PI / 2, haloMatWarm, thelaAssets, cullableObjects);
+  addThelaCart(group, 12.4, -12.5, -Math.PI / 2, haloMatWarm, thelaAssets, cullableObjects);
+  addThelaCart(group, -12.4, -66, Math.PI / 2, haloMatWarm, thelaAssets, cullableObjects);
 
   // Chai Dhaba outdoor wooden tea table & cool glow outside Super Mart
-  const tableMat = new THREE.MeshStandardMaterial({ color: 0x5c3e26, roughness: 0.85 });
-  const teaTable = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.72, 1.0), tableMat);
+  const teaTable = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.72, 1.0), thelaAssets.wood);
   teaTable.position.set(-13.2, 0.58, -5.2);
+  teaTable.castShadow = false;
+  teaTable.receiveShadow = false;
   group.add(teaTable);
+  cullableObjects.push({ obj: teaTable, x: -13.2, z: -5.2, maxDistSq: CULL_DIST_SQ });
 
   const martDoorHalo = new THREE.Sprite(haloMatCool);
   martDoorHalo.position.set(14.6, 2.4, -5.5);
   martDoorHalo.scale.set(5.2, 5.2, 1);
   group.add(martDoorHalo);
+  cullableObjects.push({ obj: martDoorHalo, x: 14.6, z: -5.5, maxDistSq: CULL_DIST_SQ });
 
   // Rooftop sponsor billboards high above avenue
   const addBillboard = (tex: THREE.Texture, x: number, y: number, z: number, rotY = 0) => {
     const bg = new THREE.Group();
     bg.position.set(x, y, z);
     bg.rotation.y = rotY;
-    const frame = new THREE.Mesh(
-      new THREE.BoxGeometry(12.2, 5.4, 0.36),
-      new THREE.MeshStandardMaterial({ color: 0x161a22, roughness: 0.7 })
-    );
+    const frame = new THREE.Mesh(new THREE.BoxGeometry(12.2, 5.4, 0.36), shopFrameMat);
     const face = new THREE.Mesh(
       new THREE.PlaneGeometry(11.6, 4.8),
       new THREE.MeshBasicMaterial({ map: tex })
     );
     face.position.z = 0.22;
     bg.add(frame, face);
+    bg.traverse((o) => {
+      o.castShadow = false;
+      o.receiveShadow = false;
+      o.frustumCulled = true;
+    });
     group.add(bg);
+    cullableObjects.push({ obj: bg, x, z, maxDistSq: TOWER_CULL_DIST_SQ });
   };
   addBillboard(textures.billboardTex[1], -15, 21, -62, 0.16);
   addBillboard(textures.billboardTex[0], 17, 23, -95, -0.2);
@@ -572,10 +646,63 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
     addBuilding(x, z, w, h, d, textures.buildingFacades[idx % textures.buildingFacades.length]);
   });
 
-  // Palm trees along Clifton Beach
-  for (let x = -190; x <= 170; x += 28) {
-    addPalmTree(group, x, 122, 0.92 + ((x * 13) % 3) * 0.12);
+  // Instanced Palm Trees along Clifton Beach (2 draw calls total instead of ~56!)
+  for (let x = -180; x <= 170; x += 44) {
+    const s = 0.92 + (Math.abs(x * 13) % 3) * 0.12;
+    _euler.set(0, 0, 0.08);
+    _quat.setFromEuler(_euler);
+    _pos.set(x, 3.3 * s, 122);
+    _scale.set(s, s, s);
+    palmTrunkMatrices.push(new THREE.Matrix4().compose(_pos, _quat, _scale));
+
+    for (let i = 0; i < 6; i++) {
+      const angle = (i / 6) * Math.PI * 2;
+      _euler.set(Math.sin(angle) * 1.2, 0, Math.cos(angle) * 1.2);
+      _quat.setFromEuler(_euler);
+      _pos.set(x + (Math.cos(angle) * 1.2 + 0.25) * s, 6.45 * s, 122 + Math.sin(angle) * 1.2 * s);
+      palmFrondMatrices.push(new THREE.Matrix4().compose(_pos, _quat, _scale));
+    }
   }
+
+  // Build and attach all static InstancedMeshes (1 draw call each!)
+  const pushInstanced = (
+    geo: THREE.BufferGeometry,
+    mat: THREE.Material,
+    mats: THREE.Matrix4[]
+  ) => {
+    if (mats.length === 0) return;
+    const im = new THREE.InstancedMesh(geo, mat, mats.length);
+    for (let i = 0; i < mats.length; i++) {
+      im.setMatrixAt(i, mats[i]);
+    }
+    im.instanceMatrix.needsUpdate = true;
+    im.computeBoundingSphere();
+    im.castShadow = false;
+    im.receiveShadow = false;
+    im.frustumCulled = true;
+    group.add(im);
+  };
+
+  pushInstanced(unitBoxGeo, acMat, acMatrices);
+  pushInstanced(unitBoxGeo, sharedRoofMat, parapetMatrices);
+  pushInstanced(new THREE.CylinderGeometry(0.12, 0.2, 3.0, 4), signPostMat, antennaMatrices);
+  pushInstanced(new THREE.SphereGeometry(0.45, 5, 4), redBeaconMat, beaconMatrices);
+  pushInstanced(new THREE.CylinderGeometry(0.08, 0.14, 8.6, 5), signPostMat, lampPoleMatrices);
+  pushInstanced(new THREE.BoxGeometry(2.6, 0.11, 0.12), signPostMat, lampArmMatrices);
+  pushInstanced(new THREE.BoxGeometry(0.85, 0.14, 0.36), lampGlowMat, lampHeadMatrices);
+  pushInstanced(
+    new THREE.CylinderGeometry(0.18, 0.32, 6.6, 5),
+    new THREE.MeshLambertMaterial({ color: 0x56412f }),
+    palmTrunkMatrices
+  );
+  pushInstanced(
+    new THREE.ConeGeometry(0.58, 3.4, 3),
+    new THREE.MeshLambertMaterial({ color: 0x204d2d, side: THREE.DoubleSide }),
+    palmFrondMatrices
+  );
+
+  // Clean scratch identity
+  _mat4.identity();
 
   // Interactive Landmark Glow Rings
   const landmarkColors: Record<GameLandmark['type'], number> = {
@@ -588,7 +715,7 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
     const lg = new THREE.Group();
     lg.position.set(lm.x, 0.08, lm.z);
     const ring = new THREE.Mesh(
-      new THREE.RingGeometry(2.6, 3.3, 32),
+      new THREE.RingGeometry(2.6, 3.3, 24),
       new THREE.MeshBasicMaterial({
         color: landmarkColors[lm.type],
         transparent: true,
@@ -603,12 +730,12 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
     if (lm.type === 'ev') {
       const post = new THREE.Mesh(
         new THREE.BoxGeometry(0.4, 4.2, 0.4),
-        new THREE.MeshStandardMaterial({ color: 0x1a3f3a, metalness: 0.65, roughness: 0.38 })
+        new THREE.MeshLambertMaterial({ color: 0x1a3f3a })
       );
       post.position.set(3.2, 2.1, 0);
       const canopy = new THREE.Mesh(
         new THREE.BoxGeometry(7.2, 0.28, 4.2),
-        new THREE.MeshStandardMaterial({
+        new THREE.MeshLambertMaterial({
           color: 0x0f766e,
           emissive: 0x10b981,
           emissiveIntensity: 0.45,
@@ -618,8 +745,14 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
       lg.add(post, canopy);
     }
 
+    lg.traverse((o) => {
+      o.castShadow = false;
+      o.receiveShadow = false;
+      o.frustumCulled = true;
+    });
     group.add(lg);
     landmarkMeshes.set(lm.id, lg);
+    cullableObjects.push({ obj: lg, x: lm.x, z: lm.z, maxDistSq: CULL_DIST_SQ });
   }
 
   return {
@@ -633,5 +766,6 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
     streetLightGlows,
     seaMesh,
     skyDome,
+    cullableObjects,
   };
 }

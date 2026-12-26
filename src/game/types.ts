@@ -1,3 +1,5 @@
+import type { CustomAssetMeta } from './assetStore';
+
 export type CharacterId = 'bilal' | 'kabir' | 'raza' | 'sara';
 
 export type CameraMode = 'chase' | 'cinematic' | 'drone';
@@ -7,6 +9,7 @@ export type WeatherMode = 'night_rain' | 'monsoon' | 'dusk' | 'morning';
 export type VehicleId = 'gtr' | 'ev_gt' | 'bike' | 'rickshaw';
 
 export type GamePhase =
+  | 'intro_splash'
   | 'title'
   | 'intro_cutscene'
   | 'playing'
@@ -152,6 +155,16 @@ export interface HudSnapshot {
   messages: PhoneMessage[];
   statusToast: string | null;
   clockText: string;
+  customModelName: string | null;
+  customModelRotDeg: number;
+  customModelScale: number;
+  customCharName: string | null;
+  customCharRotDeg: number;
+  customCharScale: number;
+  activeCustomCarId: string | null;
+  activeCustomCharId: string | null;
+  savedAssets: CustomAssetMeta[];
+  introProgress: number;
 }
 
 export const CHARACTERS: Record<CharacterId, CharacterProfile> = {
@@ -226,9 +239,9 @@ export const VEHICLES: Record<VehicleId, VehicleSpec> = {
     id: 'gtr',
     name: 'R34 Street Coupe',
     category: 'Modified Tuner',
-    maxSpeed: 42,
-    accel: 24,
-    handling: 2.65,
+    maxSpeed: 58,
+    accel: 38,
+    handling: 3.15,
     isEV: false,
     defaultColor: 0x5c636e,
     unlockCost: 0,
@@ -237,9 +250,9 @@ export const VEHICLES: Record<VehicleId, VehicleSpec> = {
     id: 'ev_gt',
     name: 'Indus EV Volt',
     category: 'Eco Electric GT',
-    maxSpeed: 48,
-    accel: 30,
-    handling: 2.9,
+    maxSpeed: 64,
+    accel: 46,
+    handling: 3.35,
     isEV: true,
     defaultColor: 0x1c7c8c,
     unlockCost: 900,
@@ -248,9 +261,9 @@ export const VEHICLES: Record<VehicleId, VehicleSpec> = {
     id: 'bike',
     name: '650cc Street Fighter',
     category: 'Heavy Bike',
-    maxSpeed: 45,
-    accel: 28,
-    handling: 3.35,
+    maxSpeed: 60,
+    accel: 42,
+    handling: 3.7,
     isEV: false,
     defaultColor: 0x252830,
     unlockCost: 450,
@@ -259,9 +272,9 @@ export const VEHICLES: Record<VehicleId, VehicleSpec> = {
     id: 'rickshaw',
     name: 'Qingqi Turbo 3W',
     category: 'Desi Auto Rickshaw',
-    maxSpeed: 28,
-    accel: 18,
-    handling: 3.1,
+    maxSpeed: 36,
+    accel: 24,
+    handling: 3.4,
     isEV: false,
     defaultColor: 0x236947,
     unlockCost: 0,
