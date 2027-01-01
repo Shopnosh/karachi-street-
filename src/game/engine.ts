@@ -318,6 +318,10 @@ export class KarachiGameEngine {
   private lastHudEmit = 0;
   private currentLandmark: GameLandmark | null = null;
   private camFov = 58;
+  private perfSampleFrames = 0;
+  private perfSampleMs = 0;
+  private perfAutoScaled = false;
+  private activePixelRatio = 1;
 
   constructor(container: HTMLElement, onHudUpdate: (snap: HudSnapshot) => void) {
     this.container = container;
@@ -337,9 +341,16 @@ export class KarachiGameEngine {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.activePixelRatio = this.isSoftwareGl
+      ? 0.8
+      : this.isLowEnd
+        ? Math.min(window.devicePixelRatio, 1.0)
+        : Math.min(window.devicePixelRatio, 1.35);
+    this.renderer.setPixelRatio(this.activePixelRatio);
+    this.renderer.shadowMap.enabled = !this.isLowEnd;
+    if (this.renderer.shadowMap.enabled) {
+      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    }
     this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
 
     container.appendChild(this.renderer.domElement);
@@ -373,7 +384,7 @@ export class KarachiGameEngine {
 
     this.keyLight = new THREE.DirectionalLight(0xffe3b5, 1.6);
     this.keyLight.position.set(22, 42, 20);
-    this.keyLight.castShadow = true;
+    this.keyLight.castShadow = !this.isLowEnd;
     this.keyLight.shadow.mapSize.set(1024, 1024);
     this.keyLight.shadow.camera.near = 10;
     this.keyLight.shadow.camera.far = 110;
@@ -1594,6 +1605,7 @@ export class KarachiGameEngine {
     const h = Math.max(1, this.container.clientHeight || window.innerHeight);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(this.activePixelRatio);
     this.renderer.setSize(w, h);
   };
 
@@ -1684,8 +1696,23 @@ export class KarachiGameEngine {
     // Frame-rate independent clamped deltaTime via THREE.Clock (locks fast arcade feel across all displays)
     const dt = Math.min(this.clock.getDelta(), 0.05) || 0.016;
     const now = performance.now();
+    const rawFrameMs = this.lastTime > 0 ? now - this.lastTime : 16.7;
     this.lastTime = now;
     this.elapsed += dt;
+
+    // Auto-detect PCs without dedicated GPU / slow mobile browsers and switch to smooth mode
+    if (!this.perfAutoScaled && this.elapsed > 2.0 && rawFrameMs < 500) {
+      this.perfSampleFrames += 1;
+      this.perfSampleMs += rawFrameMs;
+      if (this.perfSampleFrames >= 40) {
+        const avgMs = this.perfSampleMs / this.perfSampleFrames;
+        if (avgMs > 38) {
+          this.applyFastFallback();
+        }
+        this.perfSampleFrames = 0;
+        this.perfSampleMs = 0;
+      }
+    }
 
     this.stepSimulation(dt);
     this.renderer.render(this.scene, this.camera);
@@ -1701,6 +1728,21 @@ export class KarachiGameEngine {
       this.frameId = requestAnimationFrame(this.tick);
     }
   };
+
+  private applyFastFallback() {
+    this.perfAutoScaled = true;
+    this.isLowEnd = true;
+    this.activePixelRatio = Math.min(window.devicePixelRatio, 0.85);
+    this.renderer.setPixelRatio(this.activePixelRatio);
+    this.renderer.shadowMap.enabled = false;
+    this.keyLight.castShadow = false;
+    this.camera.far = 260;
+    this.camera.updateProjectionMatrix();
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    this.renderer.setSize(w, h);
+    this.rainLines.geometry.setDrawRange(0, Math.floor(this.rainCount * 0.45) * 2);
+  }
 
   private stepSimulation(dt: number) {
     // Timers
