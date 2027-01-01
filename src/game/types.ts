@@ -156,6 +156,13 @@ export interface HudSnapshot {
   messages: PhoneMessage[];
   statusToast: string | null;
   clockText: string;
+  districtName: string;
+  vehicleHealth: number; // 0-100 integrity
+  playerLevel: number;
+  xp: number;
+  xpNext: number;
+  policeRank: string;
+  achievements: string[];
   customModelName: string | null;
   customModelRotDeg: number;
   customModelScale: number;
@@ -547,4 +554,19 @@ export const INITIAL_MESSAGES: PhoneMessage[] = [
     text: 'Agar gaadi ya stamina kam ho to Chai Dhaba ya Solar EV Hub par ruk jana. Stay safe!',
     time: '11:40 PM',
   },
+];
+
+export interface AchievementDef {
+  id: string;
+  title: string;
+  desc: string;
+}
+
+export const ACHIEVEMENTS: AchievementDef[] = [
+  { id: 'first_drive', title: 'Karachi Rookie', desc: 'Start driving on Shahrah-e-Faisal' },
+  { id: 'speed_120', title: 'Shahrah Racer', desc: 'Hit 120 km/h speed' },
+  { id: 'saddar_explorer', title: 'Saddar Explorer', desc: 'Visit Saddar & Empress Market' },
+  { id: 'burns_road', title: 'Burns Road Foodie', desc: 'Drive through Burns Road' },
+  { id: 'clifton_breeze', title: 'Clifton Breeze', desc: 'Reach Clifton Beach coastline' },
+  { id: 'karachi_badshah', title: 'Karachi Badshah', desc: 'Complete a mission & earn respect' },
 ];

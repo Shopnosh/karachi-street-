@@ -47,6 +47,8 @@ interface SavePayload {
   cash: number;
   rewardPoints: number;
   ecoPoints: number;
+  xp?: number;
+  achievements?: string[];
   completedMissions: string[];
   garage: GarageState;
   activeCustomCarId?: string | null;
@@ -389,6 +391,9 @@ export class KarachiGameEngine {
   private cash = 500;
   private rewardPoints = 120;
   private ecoPoints = 40;
+  private xp = 0;
+  private vehicleHealth = 100;
+  private achievements: string[] = [];
   private health = 100;
   private maxHealth = 100;
   private stamina = 92;
@@ -1122,9 +1127,16 @@ export class KarachiGameEngine {
 
   public setUnderglow(hex: string) {
     this.garage.underglowHex = hex;
-    if (this.playerVehicleRig.underglowMat) {
-      this.playerVehicleRig.underglowMat.color.set(hex);
-      this.playerVehicleRig.underglowMat.opacity = hex === '#000000' ? 0 : 0.45;
+    const mat = this.playerVehicleRig.underglowMat;
+    if (mat) {
+      const enabled = hex !== '#000000';
+      mat.color.set(hex);
+      mat.opacity = enabled ? 0.34 : 0;
+      this.playerVehicleRig.root.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh && (obj as THREE.Mesh).material === mat) {
+          obj.visible = enabled;
+        }
+      });
     }
     this.saveState();
     this.emitHud();
@@ -1369,7 +1381,7 @@ export class KarachiGameEngine {
           })
         );
         shadowPlane.rotation.x = -Math.PI / 2;
-        shadowPlane.position.y = 0.03;
+        shadowPlane.position.y = 0.062;
         root.add(shadowPlane, pivot);
         root.position.set(ag.x, 0, ag.z);
         root.rotation.y = ag.yaw;
@@ -1493,15 +1505,8 @@ export class KarachiGameEngine {
     const model = gltf.scene;
     const triCount = optimizeGlbScene(model);
 
+    // Do NOT rotate un-centered .glb wheel meshes (their pivots often sit at car origin, making tires float over the roof)
     const autoWheels: THREE.Object3D[] = [];
-    model.traverse((obj) => {
-      if ((obj as THREE.Mesh).isMesh) {
-        const lname = (obj.name || '').toLowerCase();
-        if (lname.includes('wheel') || lname.includes('tire') || lname.includes('tyre')) {
-          autoWheels.push(obj);
-        }
-      }
-    });
 
     _tmpBox.setFromObject(model);
     _tmpBox.getSize(_tmpSize);
@@ -1528,7 +1533,7 @@ export class KarachiGameEngine {
 
     const root = new THREE.Group();
     const shadowPlane = new THREE.Mesh(
-      new THREE.PlaneGeometry(3.2, 6.0),
+      new THREE.PlaneGeometry(isBus ? 3.8 : isBike ? 1.8 : 3.1, isBus ? 9.2 : isBike ? 3.2 : 5.8),
       new THREE.MeshBasicMaterial({
         map: this.textures.contactShadow,
         transparent: true,
@@ -1537,21 +1542,22 @@ export class KarachiGameEngine {
       })
     );
     shadowPlane.rotation.x = -Math.PI / 2;
-    shadowPlane.position.y = 0.03;
+    shadowPlane.position.y = 0.062;
 
-    const ugColor = new THREE.Color(
-      this.garage.underglowHex === '#000000' ? '#000000' : this.garage.underglowHex
-    );
+    // Soft radial underglow (never a sharp white rectangle on the road!)
+    const hasGlow = this.garage.underglowHex && this.garage.underglowHex !== '#000000';
     const underglowMat = new THREE.MeshBasicMaterial({
-      color: ugColor,
+      map: this.textures.bulbHalo,
+      color: new THREE.Color(hasGlow ? this.garage.underglowHex : '#000000'),
       transparent: true,
-      opacity: this.garage.underglowHex === '#000000' ? 0 : 0.55,
+      opacity: hasGlow ? 0.34 : 0,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
     });
-    const underglowPlane = new THREE.Mesh(new THREE.PlaneGeometry(2.7, 5.4), underglowMat);
+    const underglowPlane = new THREE.Mesh(new THREE.PlaneGeometry(isBus ? 4.2 : 3.2, isBus ? 8.8 : 5.4), underglowMat);
     underglowPlane.rotation.x = -Math.PI / 2;
-    underglowPlane.position.y = 0.05;
+    underglowPlane.position.y = 0.068;
+    underglowPlane.visible = Boolean(hasGlow);
 
     const dummyBrakeMat = new THREE.MeshLambertMaterial({
       color: 0xcc1e1e,
@@ -2065,6 +2071,8 @@ export class KarachiGameEngine {
       if (typeof parsed.cash === 'number') this.cash = parsed.cash;
       if (typeof parsed.rewardPoints === 'number') this.rewardPoints = parsed.rewardPoints;
       if (typeof parsed.ecoPoints === 'number') this.ecoPoints = parsed.ecoPoints;
+      if (typeof parsed.xp === 'number') this.xp = parsed.xp;
+      if (Array.isArray(parsed.achievements)) this.achievements = parsed.achievements;
       if (Array.isArray(parsed.completedMissions)) this.completedMissions = parsed.completedMissions;
       if (parsed.garage) {
         this.garage = { ...this.garage, ...parsed.garage };
@@ -2086,6 +2094,8 @@ export class KarachiGameEngine {
         cash: Math.round(this.cash),
         rewardPoints: Math.round(this.rewardPoints),
         ecoPoints: Math.round(this.ecoPoints),
+        xp: Math.round(this.xp),
+        achievements: this.achievements,
         completedMissions: this.completedMissions,
         garage: this.garage,
         activeCustomCarId: this.activeCustomCarId,
@@ -2095,6 +2105,48 @@ export class KarachiGameEngine {
     } catch {
       // ignore quota errors
     }
+  }
+
+  public repairVehicle() {
+    if (this.vehicleHealth >= 99) {
+      this.showToast('Vehicle already in perfect condition');
+      return;
+    }
+    const cost = 150;
+    if (this.cash < cost) {
+      this.showToast(`Need $${cost} to repair vehicle`);
+      return;
+    }
+    this.cash -= cost;
+    this.vehicleHealth = 100;
+    this.health = Math.min(this.maxHealth, this.health + 40);
+    this.audio.playCheckpoint();
+    this.showToast('Vehicle repaired to 100%!');
+    this.saveState();
+    this.emitHud();
+  }
+
+  private getDistrictName(x: number, z: number): string {
+    if (z > 82) return 'Clifton Beach';
+    if (z < -138 && x < -14) return 'Saddar · Empress Market';
+    if (z < -138 && x >= -14) return 'Burns Road Food Street';
+    if (x < -120) return 'Port Road Highway';
+    return 'Shahrah-e-Faisal';
+  }
+
+  private getPoliceRank(): string {
+    if (this.wantedLevel >= 3) return 'Most Wanted';
+    if (this.wantedLevel === 2) return 'Wanted';
+    if (this.wantedLevel === 1) return 'Traffic Watch';
+    return this.xp >= 300 ? 'Trusted Citizen' : 'Clean Record';
+  }
+
+  private unlockAchievement(id: string, title: string, xpGain = 50) {
+    if (this.achievements.includes(id)) return;
+    this.achievements.push(id);
+    this.xp += xpGain;
+    this.showToast(`Achievement: ${title} (+${xpGain} XP)`);
+    this.saveState();
   }
 
   // --- Core Simulation Loop ---
@@ -2389,7 +2441,9 @@ export class KarachiGameEngine {
               this.audio.playImpact(Math.abs(this.carSpeed) / 35);
               this.shakeStrength = Math.min(0.65, Math.abs(this.carSpeed) / 55);
               this.hitCooldown = 0.35;
-              this.health = Math.max(0, this.health - Math.abs(this.carSpeed) * 0.14);
+              const dmg = Math.abs(this.carSpeed) * 0.16;
+              this.health = Math.max(0, this.health - dmg * 0.85);
+              this.vehicleHealth = Math.max(0, this.vehicleHealth - dmg * 1.15);
             }
             this.carSpeed *= -0.25;
           }
@@ -2480,6 +2534,8 @@ export class KarachiGameEngine {
             this.rewardPoints += this.activeMission.rewardPoints;
             if (!this.completedMissions.includes(this.activeMission.id)) {
               this.completedMissions.push(this.activeMission.id);
+              this.xp += 180;
+              this.unlockAchievement('karachi_badshah', 'Karachi Badshah', 100);
             }
             this.wantedLevel = 0;
             this.saveState();
@@ -2675,6 +2731,10 @@ export class KarachiGameEngine {
           this.carZ += pushZ * 1.1;
           this.carSpeed *= 0.45;
           this.health = Math.max(0, this.health - (ag.isPursuit ? 10 : 5));
+          this.vehicleHealth = Math.max(0, this.vehicleHealth - (ag.isPursuit ? 14 : 8));
+          if (this.vehicleHealth < 30 && this.vehicleHealth > 20) {
+            this.showToast('Car damaged! Open Phone → Repair ($150)');
+          }
           this.shakeStrength = 0.45;
           this.audio.playImpact(0.75);
           if (ag.kind === 'police') {
@@ -2776,6 +2836,17 @@ export class KarachiGameEngine {
       hour12: true,
     });
 
+    const districtName = this.getDistrictName(px, pz);
+    if (this.phase === 'playing') {
+      this.unlockAchievement('first_drive', 'Karachi Rookie', 30);
+      if (speedKmh >= 120) this.unlockAchievement('speed_120', 'Shahrah Racer', 60);
+      if (districtName.includes('Saddar')) this.unlockAchievement('saddar_explorer', 'Saddar Explorer', 50);
+      if (districtName.includes('Burns Road')) this.unlockAchievement('burns_road', 'Burns Road Foodie', 50);
+      if (districtName.includes('Clifton')) this.unlockAchievement('clifton_breeze', 'Clifton Breeze', 50);
+    }
+    const playerLevel = 1 + Math.floor(this.xp / 200);
+    const xpNext = 200;
+
     this.onHudUpdate({
       phase: this.phase,
       cash: Math.round(this.cash),
@@ -2814,6 +2885,13 @@ export class KarachiGameEngine {
       messages: this.messages,
       statusToast: this.statusToast,
       clockText,
+      districtName,
+      vehicleHealth: Math.round(this.vehicleHealth),
+      playerLevel,
+      xp: Math.round(this.xp % 200),
+      xpNext,
+      policeRank: this.getPoliceRank(),
+      achievements: [...this.achievements],
       customModelName: this.customModelName,
       customModelRotDeg: this.customModelRotDeg,
       customModelScale: this.customModelScale,

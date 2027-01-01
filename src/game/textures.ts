@@ -330,45 +330,45 @@ export function createTextureBundle(anisotropy: number): TextureBundle {
     return t;
   };
 
-  // --- Crisp, Realistic Karachi Asphalt Road (clean markings, zero blotchy dots) ---
+  // --- Crisp, High-Contrast Realistic Karachi Asphalt Road ---
   const [rc, rctx] = makeCanvas(512, 512);
-  rctx.fillStyle = '#202630';
+  rctx.fillStyle = '#313844';
   rctx.fillRect(0, 0, 512, 512);
 
-  // Subtle realistic asphalt aggregate grain
-  for (let i = 0; i < 3600; i++) {
-    const v = 24 + Math.floor(Math.random() * 24);
-    rctx.fillStyle = `rgb(${v},${v + 3},${v + 8})`;
+  // Fine stone asphalt aggregate grain
+  for (let i = 0; i < 4200; i++) {
+    const v = 38 + Math.floor(Math.random() * 28);
+    rctx.fillStyle = `rgb(${v},${v + 4},${v + 10})`;
     rctx.fillRect(Math.random() * 512, Math.random() * 512, 2, 2);
   }
 
-  // Subtle worn dark tire tracks down both lanes
+  // Subtle darker worn tire tracks in each lane
   [105, 195, 315, 405].forEach((tx) => {
     const g = rctx.createLinearGradient(tx - 24, 0, tx + 24, 0);
-    g.addColorStop(0, 'rgba(10,12,18,0)');
-    g.addColorStop(0.5, 'rgba(8,10,16,0.42)');
-    g.addColorStop(1, 'rgba(10,12,18,0)');
+    g.addColorStop(0, 'rgba(12,15,22,0)');
+    g.addColorStop(0.5, 'rgba(12,15,22,0.38)');
+    g.addColorStop(1, 'rgba(12,15,22,0)');
     rctx.fillStyle = g;
     rctx.fillRect(tx - 24, 0, 48, 512);
   });
 
-  // Crisp continuous white curb shoulder stripes
-  rctx.fillStyle = 'rgba(232,236,242,0.82)';
-  rctx.fillRect(16, 0, 8, 512);
-  rctx.fillRect(488, 0, 8, 512);
+  // Crisp continuous white edge curb lines
+  rctx.fillStyle = 'rgba(242,245,250,0.92)';
+  rctx.fillRect(14, 0, 10, 512);
+  rctx.fillRect(488, 0, 10, 512);
 
-  // Sharp double-amber dashed center divider (classic Karachi boulevard feel)
-  rctx.fillStyle = 'rgba(245,190,66,0.9)';
-  for (let y = 18; y < 512; y += 84) {
-    rctx.fillRect(247, y, 6, 48);
-    rctx.fillRect(259, y, 6, 48);
+  // Bold double-amber dashed Karachi center divider
+  rctx.fillStyle = 'rgba(250,198,68,0.96)';
+  for (let y = 16; y < 512; y += 84) {
+    rctx.fillRect(246, y, 7, 50);
+    rctx.fillRect(259, y, 7, 50);
   }
 
-  // Crisp subtle white outer lane dashes
-  rctx.fillStyle = 'rgba(226,232,240,0.42)';
-  for (let y = 26; y < 512; y += 104) {
-    rctx.fillRect(132, y, 4, 34);
-    rctx.fillRect(376, y, 4, 34);
+  // Clean outer white lane dashes
+  rctx.fillStyle = 'rgba(232,238,245,0.62)';
+  for (let y = 24; y < 512; y += 104) {
+    rctx.fillRect(130, y, 5, 38);
+    rctx.fillRect(377, y, 5, 38);
   }
   const roadAlbedo = track(finalizeColorTex(rc, anisotropy, 1, 1));
 

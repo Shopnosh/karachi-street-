@@ -656,6 +656,87 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
     addBuilding(x, z, w, h, d, textures.buildingFacades[idx % textures.buildingFacades.length]);
   });
 
+  // --- Recognizable Karachi Landmarks (low-poly, zero extra lights/shadows for locked 60 FPS) ---
+  // 1. Mazar-e-Quaid iconic white marble mausoleum dome on the northern skyline
+  const marbleMat = new THREE.MeshLambertMaterial({ color: 0xf1f5f9, emissive: 0x334155, emissiveIntensity: 0.45 });
+  const mazarGroup = new THREE.Group();
+  mazarGroup.position.set(0, 0, -252);
+  const mazarPlinth = new THREE.Mesh(new THREE.BoxGeometry(58, 4.5, 42), marbleMat);
+  mazarPlinth.position.y = 2.25;
+  const mazarCube = new THREE.Mesh(new THREE.BoxGeometry(26, 18, 26), marbleMat);
+  mazarCube.position.y = 13.5;
+  const mazarDome = new THREE.Mesh(new THREE.SphereGeometry(12.2, 16, 12, 0, Math.PI * 2, 0, Math.PI / 2), marbleMat);
+  mazarDome.position.y = 22.0;
+  const mazarFinial = new THREE.Mesh(
+    new THREE.ConeGeometry(1.1, 6.2, 6),
+    new THREE.MeshBasicMaterial({ color: 0xf5b942 })
+  );
+  mazarFinial.position.y = 36.2;
+  mazarGroup.add(mazarPlinth, mazarCube, mazarDome, mazarFinial);
+  group.add(mazarGroup);
+
+  // 2. Saddar / Empress Market sandstone clocktower silhouette
+  const sandStoneMat = new THREE.MeshLambertMaterial({ color: 0xb68d65 });
+  const empressGroup = new THREE.Group();
+  empressGroup.position.set(-56, 0, -142);
+  const empBase = new THREE.Mesh(new THREE.BoxGeometry(20, 11, 14), sandStoneMat);
+  empBase.position.y = 5.5;
+  const empTower = new THREE.Mesh(new THREE.BoxGeometry(5.5, 22, 5.5), sandStoneMat);
+  empTower.position.y = 21;
+  const empClock = new THREE.Mesh(
+    new THREE.CircleGeometry(1.65, 12),
+    new THREE.MeshBasicMaterial({ color: 0xfff3d1 })
+  );
+  empClock.position.set(0, 26.5, 2.82);
+  const empSpire = new THREE.Mesh(new THREE.ConeGeometry(3.4, 9.5, 4), new THREE.MeshLambertMaterial({ color: 0x3b2f26 }));
+  empSpire.rotation.y = Math.PI / 4;
+  empSpire.position.y = 36.5;
+  empressGroup.add(empBase, empTower, empClock, empSpire);
+  group.add(empressGroup);
+
+  // 3. Burns Road Food Street & Clifton Beach entrance arches
+  const addArch = (x: number, z: number, width: number, rotY: number, color: number) => {
+    const ag = new THREE.Group();
+    ag.position.set(x, 0, z);
+    ag.rotation.y = rotY;
+    const pillarMat = new THREE.MeshLambertMaterial({ color: 0x1e2530 });
+    const barMat = new THREE.MeshBasicMaterial({ color });
+    [-width / 2, width / 2].forEach((px) => {
+      const p = new THREE.Mesh(new THREE.BoxGeometry(1.1, 8.8, 1.1), pillarMat);
+      p.position.set(px, 4.4, 0);
+      ag.add(p);
+    });
+    const beam = new THREE.Mesh(new THREE.BoxGeometry(width + 1.8, 1.35, 1.3), barMat);
+    beam.position.set(0, 8.9, 0);
+    ag.add(beam);
+    group.add(ag);
+  };
+  addArch(-18, -161, 18, Math.PI / 2, 0xf59e0b); // Burns Road arch
+  addArch(0, 108, 22, 0, 0x38bdf8); // Clifton Beach arch
+
+  // Crisp zebra crosswalk stripes at Shahrah-e-Faisal intersections
+  const stripeMat = new THREE.MeshBasicMaterial({
+    color: 0xe2e8f0,
+    transparent: true,
+    opacity: 0.78,
+    depthWrite: false,
+  });
+  const stripeGeo = new THREE.PlaneGeometry(1.1, 3.8);
+  const stripeMatrices: THREE.Matrix4[] = [];
+  [-33, -112, -161].forEach((iz) => {
+    for (let sx = -8.2; sx <= 8.2; sx += 2.35) {
+      _euler.set(-Math.PI / 2, 0, 0);
+      _quat.setFromEuler(_euler);
+      _pos.set(sx, 0.059, iz + 8.5);
+      _scale.set(1, 1, 1);
+      stripeMatrices.push(new THREE.Matrix4().compose(_pos, _quat, _scale));
+    }
+  });
+  const stripeInst = new THREE.InstancedMesh(stripeGeo, stripeMat, stripeMatrices.length);
+  stripeMatrices.forEach((m, idx) => stripeInst.setMatrixAt(idx, m));
+  stripeInst.instanceMatrix.needsUpdate = true;
+  group.add(stripeInst);
+
   // Instanced Palm Trees along Clifton Beach (2 draw calls total instead of ~56!)
   for (let x = -180; x <= 170; x += 44) {
     const s = 0.92 + (Math.abs(x * 13) % 3) * 0.12;

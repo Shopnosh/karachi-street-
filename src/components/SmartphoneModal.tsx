@@ -1,20 +1,25 @@
 import { useState } from 'react';
 import {
+  Award,
   Car,
+  Check,
   Clock,
   CloudRain,
   MapPin,
   MessageSquare,
   Moon,
   Radio,
+  Shield,
   Sun,
   Sunset,
   Volume2,
   VolumeX,
   Wallet,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
+  ACHIEVEMENTS,
   CHARACTERS,
   MISSIONS,
   VEHICLES,
@@ -29,6 +34,7 @@ interface SmartphoneModalProps {
   onStartMission: (id: string) => void;
   onFreeRoam: () => void;
   onSummonRide: () => void;
+  onRepairCar: () => void;
   onSetRadio: (station: RadioStationId) => void;
   onSetWeather: (weather: WeatherMode) => void;
   onToggleAutoTime: (enabled: boolean) => void;
@@ -45,6 +51,7 @@ export function SmartphoneModal({
   onStartMission,
   onFreeRoam,
   onSummonRide,
+  onRepairCar,
   onSetRadio,
   onSetWeather,
   onToggleAutoTime,
@@ -69,7 +76,7 @@ export function SmartphoneModal({
       <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
         <div>
           <p className="font-display text-sm font-bold tracking-wide text-[#f5b942]">Karachi OS</p>
-          <p className="font-mono-num text-[11px] text-slate-400">{hud.clockText} · {CHARACTERS[hud.characterId].name}</p>
+          <p className="font-mono-num text-[11px] text-slate-400">{hud.districtName} · {hud.clockText}</p>
         </div>
         <button
           onClick={onClose}
@@ -189,6 +196,61 @@ export function SmartphoneModal({
             </div>
 
             <div className="rounded-xl border border-white/10 bg-white/[0.04] p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Shield className="h-3.5 w-3.5 text-sky-400" />
+                  <p className="text-xs font-semibold text-white">Level {hud.playerLevel} · {hud.policeRank}</p>
+                </div>
+                <span className="font-mono-num text-[10px] text-slate-400">
+                  {hud.xp}/{hud.xpNext} XP
+                </span>
+              </div>
+              <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                <div
+                  className="h-full bg-sky-400 transition-[width] duration-200"
+                  style={{ width: `${Math.min(100, Math.round((hud.xp / Math.max(1, hud.xpNext)) * 100))}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-white/10 bg-white/[0.04] p-3">
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-semibold text-white">Vehicle Integrity</p>
+                <span
+                  className={`font-mono-num text-xs font-bold ${
+                    hud.vehicleHealth >= 65
+                      ? 'text-emerald-400'
+                      : hud.vehicleHealth >= 35
+                        ? 'text-amber-400'
+                        : 'text-rose-400'
+                  }`}
+                >
+                  {hud.vehicleHealth}%
+                </span>
+              </div>
+              <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                <div
+                  className={`h-full transition-[width] duration-200 ${
+                    hud.vehicleHealth >= 65
+                      ? 'bg-emerald-400'
+                      : hud.vehicleHealth >= 35
+                        ? 'bg-amber-400'
+                        : 'bg-rose-400'
+                  }`}
+                  style={{ width: `${Math.max(0, Math.min(100, hud.vehicleHealth))}%` }}
+                />
+              </div>
+              <button
+                onClick={() => onRepairCar()}
+                disabled={hud.vehicleHealth >= 99}
+                className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#f5b942] py-1.5 text-xs font-semibold text-[#0b0f17] transition-colors hover:bg-[#fbbf24] disabled:cursor-not-allowed disabled:bg-white/10 disabled:text-slate-400"
+              >
+                <Wrench className="h-3.5 w-3.5" />
+                <span>{hud.vehicleHealth >= 99 ? 'Vehicle Mint Condition' : 'Repair Car ($150)'}</span>
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-white/10 bg-white/[0.04] p-3">
               <p className="text-xs font-semibold text-white">Ride Hailing</p>
               <p className="mt-0.5 text-[11px] text-slate-400">
                 Active: {VEHICLES[hud.vehicleId].name}
@@ -203,6 +265,43 @@ export function SmartphoneModal({
                 <Car className="h-3.5 w-3.5" />
                 <span>Summon Ride Here</span>
               </button>
+            </div>
+
+            <div className="rounded-xl border border-white/10 bg-white/[0.04] p-3">
+              <div className="mb-2 flex items-center justify-between">
+                <div className="flex items-center gap-1.5">
+                  <Award className="h-3.5 w-3.5 text-[#f5b942]" />
+                  <p className="text-xs font-semibold text-white">Achievements</p>
+                </div>
+                <span className="font-mono-num text-[10px] text-[#f5b942]">
+                  {hud.achievements.length}/{ACHIEVEMENTS.length}
+                </span>
+              </div>
+              <div className="space-y-1.5">
+                {ACHIEVEMENTS.map((ach) => {
+                  const unlocked = hud.achievements.includes(ach.id);
+                  return (
+                    <div
+                      key={ach.id}
+                      className={`flex items-start gap-2 rounded-lg border px-2 py-1.5 ${
+                        unlocked
+                          ? 'border-emerald-400/35 bg-emerald-400/10'
+                          : 'border-white/5 bg-black/20 opacity-65'
+                      }`}
+                    >
+                      <Check
+                        className={`mt-0.5 h-3 w-3 shrink-0 ${
+                          unlocked ? 'text-emerald-400' : 'text-slate-600'
+                        }`}
+                      />
+                      <div className="min-w-0">
+                        <p className="truncate text-[11px] font-semibold text-white">{ach.title}</p>
+                        <p className="truncate text-[10px] text-slate-400">{ach.desc}</p>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           </div>
         )}

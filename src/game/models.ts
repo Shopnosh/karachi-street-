@@ -109,6 +109,25 @@ function makeDetailedWheel(
   return { pivot, spin };
 }
 
+let cachedSoftGlowTex: THREE.CanvasTexture | null = null;
+function getSoftGlowTexture(): THREE.CanvasTexture {
+  if (cachedSoftGlowTex) return cachedSoftGlowTex;
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 128;
+  const ctx = c.getContext('2d');
+  if (ctx) {
+    const g = ctx.createRadialGradient(64, 64, 6, 64, 64, 62);
+    g.addColorStop(0, 'rgba(255,255,255,0.95)');
+    g.addColorStop(0.45, 'rgba(255,255,255,0.35)');
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 128, 128);
+  }
+  cachedSoftGlowTex = new THREE.CanvasTexture(c);
+  return cachedSoftGlowTex;
+}
+
 function addContactShadow(
   parent: THREE.Group,
   shadowTex: THREE.Texture,
@@ -125,7 +144,7 @@ function addContactShadow(
     })
   );
   plane.rotation.x = -Math.PI / 2;
-  plane.position.y = 0.03;
+  plane.position.y = 0.062;
   parent.add(plane);
 }
 
@@ -352,18 +371,21 @@ export function buildGtrCoupe(
     root.add(ex);
   });
 
-  // Crisp glowing cool-white/cyan underglow pool reflecting onto wet road
-  const ugColor = new THREE.Color(underglowHex === '#000000' ? '#000000' : underglowHex);
+  // Soft radial underglow (never a sharp solid rectangle on the road!)
+  const hasGlow = underglowHex && underglowHex !== '#000000';
+  const ugColor = new THREE.Color(hasGlow ? underglowHex : '#000000');
   const underglowMat = new THREE.MeshBasicMaterial({
+    map: getSoftGlowTexture(),
     color: ugColor,
     transparent: true,
-    opacity: underglowHex === '#000000' ? 0 : 0.62,
+    opacity: hasGlow ? 0.34 : 0,
     depthWrite: false,
     blending: THREE.AdditiveBlending,
   });
-  const underglowPlane = new THREE.Mesh(new THREE.PlaneGeometry(2.8, 5.65), underglowMat);
+  const underglowPlane = new THREE.Mesh(new THREE.PlaneGeometry(3.2, 5.8), underglowMat);
   underglowPlane.rotation.x = -Math.PI / 2;
-  underglowPlane.position.y = 0.055;
+  underglowPlane.position.y = 0.068;
+  underglowPlane.visible = Boolean(hasGlow);
   root.add(underglowPlane);
 
   // Clean front/rear license plates

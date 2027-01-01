@@ -148,7 +148,7 @@ export default function App() {
                 Karachi Streets
               </h1>
               <p className="mt-1 text-xs font-medium text-[#f5b942] drop-shadow-[0_1px_6px_rgba(0,0,0,0.95)]">
-                Shahrah-e-Faisal
+                {hud.districtName}
               </p>
             </div>
           ) : hud.activeMission ? (
@@ -538,6 +538,7 @@ export default function App() {
           onStartMission={(id) => launchMission(id)}
           onFreeRoam={() => engineRef.current?.startFreeRoam()}
           onSummonRide={() => engineRef.current?.summonRide()}
+          onRepairCar={() => engineRef.current?.repairVehicle()}
           onSetRadio={(s) => engineRef.current?.setRadioStation(s)}
           onSetWeather={(w) => engineRef.current?.setWeather(w)}
           onToggleAutoTime={(enabled) => engineRef.current?.setAutoTimeSync(enabled)}
