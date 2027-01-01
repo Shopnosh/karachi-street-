@@ -200,7 +200,7 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
   seaMesh.receiveShadow = false;
   group.add(seaMesh);
 
-  // Wet Asphalt Road (receives player shadow cleanly)
+  // Clean Asphalt Roads (per-road UV scaling prevents stretching; distinct Y eliminates Z-fighting at intersections)
   const roadMat = new THREE.MeshLambertMaterial({
     map: textures.roadAlbedo,
     polygonOffset: true,
@@ -213,10 +213,20 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
     const dz = r.z2 - r.z1;
     const len = Math.hypot(dx, dz);
     const angle = Math.atan2(dx, dz);
-    const roadMesh = new THREE.Mesh(new THREE.PlaneGeometry(r.w, len), roadMat);
+    const isEastWest = Math.abs(dx) > Math.abs(dz);
+    const geo = new THREE.PlaneGeometry(r.w, len);
+    // Scale V coordinate proportionally to real road length so lane dashes stay crisp & uniform everywhere
+    const uvAttr = geo.attributes.uv;
+    const repeatY = Math.max(1, len / 24);
+    for (let i = 0; i < uvAttr.count; i++) {
+      uvAttr.setY(i, uvAttr.getY(i) * repeatY);
+    }
+    uvAttr.needsUpdate = true;
+
+    const roadMesh = new THREE.Mesh(geo, roadMat);
     roadMesh.rotation.x = -Math.PI / 2;
     roadMesh.rotation.z = angle;
-    roadMesh.position.set((r.x1 + r.x2) / 2, 0.04, (r.z1 + r.z2) / 2);
+    roadMesh.position.set((r.x1 + r.x2) / 2, isEastWest ? 0.052 : 0.04, (r.z1 + r.z2) / 2);
     roadMesh.castShadow = false;
     roadMesh.receiveShadow = true;
     group.add(roadMesh);
@@ -235,7 +245,7 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
   });
 
   // Shared materials & InstancedMesh collectors (keeps draw calls well under 100!)
-  const acMat = new THREE.MeshLambertMaterial({ color: 0x727880 });
+  const acMat = new THREE.MeshLambertMaterial({ color: 0x3b424c });
   const signPostMat = new THREE.MeshLambertMaterial({ color: 0x1c2028 });
   const shopFrameMat = new THREE.MeshLambertMaterial({ color: 0x161920 });
   const sharedRoofMat = new THREE.MeshLambertMaterial({ color: 0x202329 });
@@ -271,14 +281,14 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
   const puddleMatWarm = new THREE.MeshBasicMaterial({
     map: textures.wetPoolWarm,
     transparent: true,
-    opacity: 0.48,
+    opacity: 0.2,
     depthWrite: false,
     blending: THREE.AdditiveBlending,
   });
   const puddleMatCool = new THREE.MeshBasicMaterial({
     map: textures.wetPoolCool,
     transparent: true,
-    opacity: 0.42,
+    opacity: 0.16,
     depthWrite: false,
     blending: THREE.AdditiveBlending,
   });
@@ -434,10 +444,10 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
     const h = 15 + (i % 3) * 5;
     const x = -22.5;
     addBuilding(x, z, 13, h, 16, textures.buildingFacades[i % textures.buildingFacades.length]);
-    [5.2, 8.6].forEach((ay, k) => {
-      _pos.set(x + 6.75, ay, z + (k === 0 ? 3.2 : -3.0));
+    [5.6, 9.0].forEach((ay, k) => {
+      _pos.set(x + 6.55, ay, z + (k === 0 ? 3.2 : -3.0));
       _quat.identity();
-      _scale.set(0.65, 0.72, 1.08);
+      _scale.set(0.42, 0.5, 0.86);
       acMatrices.push(new THREE.Matrix4().compose(_pos, _quat, _scale));
     });
   });
@@ -446,10 +456,10 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
     const h = 16 + ((i + 1) % 3) * 5.5;
     const x = 22.5;
     addBuilding(x, z, 13, h, 16, textures.buildingFacades[(i + 2) % textures.buildingFacades.length]);
-    [5.6, 9.2].forEach((ay, k) => {
-      _pos.set(x - 6.75, ay, z + (k === 0 ? -2.8 : 3.2));
+    [5.8, 9.4].forEach((ay, k) => {
+      _pos.set(x - 6.55, ay, z + (k === 0 ? -2.8 : 3.2));
       _quat.identity();
-      _scale.set(0.65, 0.72, 1.08);
+      _scale.set(0.42, 0.5, 0.86);
       acMatrices.push(new THREE.Matrix4().compose(_pos, _quat, _scale));
     });
   });
@@ -505,7 +515,7 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
   wireLines.frustumCulled = true;
   group.add(wireLines);
 
-  const bulbGeo = new THREE.SphereGeometry(0.14, 4, 3);
+  const bulbGeo = new THREE.SphereGeometry(0.085, 6, 5);
   const bulbInst = new THREE.InstancedMesh(bulbGeo, stringBulbMat, bulbMatrices.length);
   bulbMatrices.forEach((m, idx) => bulbInst.setMatrixAt(idx, m));
   bulbInst.instanceMatrix.needsUpdate = true;

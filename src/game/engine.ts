@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import {
   deleteStoredAsset,
   getStoredAsset,
@@ -113,6 +114,129 @@ function optimizeGlbScene(model: THREE.Object3D): number {
   return Math.round(triCount);
 }
 
+/**
+ * Automatically detects the forward nose of any uploaded .GLB car/bus/bike/character
+ * and returns the base Y-rotation (in degrees) needed so it faces -Z (game forward).
+ * Works for sideways buses (size.x > size.z), Sketchfab FL/BL wheel naming, headlight/rear meshes,
+ * and the standard glTF +Z forward convention.
+ */
+function computeAutoYawOffsetDeg(
+  model: THREE.Object3D,
+  category: 'car' | 'character',
+  size: THREE.Vector3
+): number {
+  if (category === 'character') {
+    // Standard glTF characters (Bilal, Mixamo/Sketchfab boys & girls) face +Z -> flip 180 to face -Z
+    return 180;
+  }
+
+  model.updateMatrixWorld(true);
+  const frontAcc = new THREE.Vector3();
+  const backAcc = new THREE.Vector3();
+  const probe = new THREE.Vector3();
+  const childBox = new THREE.Box3();
+  let frontCount = 0;
+  let backCount = 0;
+
+  const frontRe = /(^fl$|^fr$|front|headlight|head_lamp|headlamp|bumper_f|grill|grille|hood|bonnet|windshield)/i;
+  const backRe = /(^bl$|^br$|^rl$|^rr$|rear|taillight|tail_lamp|taillamp|bumper_r|exhaust|trunk|boot|spoiler)/i;
+
+  model.traverse((obj) => {
+    const nm = (obj.name || '').trim();
+    if (!nm) return;
+    const isFront = frontRe.test(nm);
+    const isBack = backRe.test(nm);
+    if (!isFront && !isBack) return;
+
+    if ((obj as THREE.Mesh).isMesh) {
+      childBox.setFromObject(obj);
+      if (childBox.isEmpty()) return;
+      childBox.getCenter(probe);
+    } else {
+      obj.getWorldPosition(probe);
+    }
+    if (isFront) {
+      frontAcc.add(probe);
+      frontCount += 1;
+    } else {
+      backAcc.add(probe);
+      backCount += 1;
+    }
+  });
+
+  if (frontCount > 0 && backCount > 0) {
+    frontAcc.divideScalar(frontCount);
+    backAcc.divideScalar(backCount);
+    const dx = frontAcc.x - backAcc.x;
+    const dz = frontAcc.z - backAcc.z;
+    if (Math.hypot(dx, dz) > 0.05) {
+      if (Math.abs(dz) >= Math.abs(dx)) {
+        // Front along +Z needs 180°, front along -Z needs 0°
+        return dz > 0 ? 180 : 0;
+      }
+      // Front along +X needs +90° (rotates +X -> -Z), front along -X needs -90° (rotates -X -> -Z)
+      return dx > 0 ? 90 : 270;
+    }
+  }
+
+  // Fallback by bounding box shape: sideways vehicles (e.g. Isuzu bus exported along X) align onto Z
+  if (size.x > size.z * 1.15) {
+    return 90;
+  }
+
+  // Standard glTF/Sketchfab vehicles face +Z -> flip 180° to drive forward along -Z
+  return 180;
+}
+
+interface CharBones {
+  leftArm?: THREE.Object3D;
+  rightArm?: THREE.Object3D;
+  leftLeg?: THREE.Object3D;
+  rightLeg?: THREE.Object3D;
+  leftArmBaseZ: number;
+  rightArmBaseZ: number;
+  leftLegBaseX: number;
+  rightLegBaseX: number;
+}
+
+/**
+ * Finds humanoid arm/leg bones in static T-pose .glb characters (like ReadyPlayerMe Bilal.glb)
+ * and lowers outstretched arms cleanly to a relaxed natural standing/walking pose.
+ */
+function captureAndRelaxCharBones(root: THREE.Object3D): CharBones | undefined {
+  let leftArm: THREE.Object3D | undefined;
+  let rightArm: THREE.Object3D | undefined;
+  let leftLeg: THREE.Object3D | undefined;
+  let rightLeg: THREE.Object3D | undefined;
+
+  root.traverse((obj) => {
+    const n = (obj.name || '').toLowerCase();
+    if (!leftArm && /(^|[:_])leftarm$|^upperarm_l$/i.test(n)) leftArm = obj;
+    else if (!rightArm && /(^|[:_])rightarm$|^upperarm_r$/i.test(n)) rightArm = obj;
+    else if (!leftLeg && /(^|[:_])leftupleg$|^thigh_l$/i.test(n)) leftLeg = obj;
+    else if (!rightLeg && /(^|[:_])rightupleg$|^thigh_r$/i.test(n)) rightLeg = obj;
+  });
+
+  if (!leftArm && !rightArm && !leftLeg && !rightLeg) return undefined;
+
+  // Lower stiff T-pose arms down naturally beside the torso
+  if (leftArm) leftArm.rotation.x += 0.12;
+  if (rightArm) rightArm.rotation.x += 0.12;
+  if (leftArm && Math.abs(leftArm.rotation.z) < 0.35) leftArm.rotation.z = 1.15;
+  if (rightArm && Math.abs(rightArm.rotation.z) < 0.35) rightArm.rotation.z = -1.15;
+
+  return {
+    leftArm,
+    rightArm,
+    leftLeg,
+    rightLeg,
+    leftArmBaseZ: leftArm ? leftArm.rotation.z : 0,
+    rightArmBaseZ: rightArm ? rightArm.rotation.z : 0,
+    leftLegBaseX: leftLeg ? leftLeg.rotation.x : 0,
+    rightLegBaseX: rightLeg ? rightLeg.rotation.x : 0,
+  };
+}
+
 interface TrafficAgent {
   rig: VehicleRig;
   kind: 'sedan' | 'rickshaw' | 'police' | 'mafia';
@@ -129,6 +253,7 @@ interface TrafficAgent {
   maxBound: number;
   isPursuit: boolean;
   hitCooldown: number;
+  stuckTimer: number;
   customAssetId?: string;
 }
 
@@ -143,13 +268,17 @@ interface PedAgent {
   phase: number;
   isCustomGlb?: boolean;
   customAssetId?: string;
+  mixer?: THREE.AnimationMixer;
+  charBones?: CharBones;
 }
 
 interface CustomModelProto {
   id: string;
   name: string;
   model: THREE.Object3D;
+  animations: THREE.AnimationClip[];
   baseScale: number;
+  autoYawDeg: number;
   rotDeg: number;
   userScale: number;
   triCount: number;
@@ -318,6 +447,7 @@ export class KarachiGameEngine {
   private customModelUrl: string | null = null;
   private customModelWrapper: THREE.Group | null = null;
   private customModelBaseScale = 1;
+  private customModelAutoYawDeg = 180;
   private customModelRotDeg = 0;
   private customModelScale = 1;
 
@@ -325,8 +455,11 @@ export class KarachiGameEngine {
   private customCharUrl: string | null = null;
   private customCharWrapper: THREE.Group | null = null;
   private customCharBaseScale = 1;
+  private customCharAutoYawDeg = 180;
   private customCharRotDeg = 0;
   private customCharScale = 1;
+  private customCharMixer: THREE.AnimationMixer | null = null;
+  private customCharBones: CharBones | undefined;
   private customCarProtos: CustomModelProto[] = [];
   private customCharProtos: CustomModelProto[] = [];
 
@@ -592,26 +725,26 @@ export class KarachiGameEngine {
       isPursuit?: boolean;
     }[] = [
       // Shahrah-e-Faisal Northbound (RIGHT lane x = +5.4, dir = -1 heading toward -Z)
-      { kind: 'sedan', axis: 'z', lane: 5.4, pos: -12, dir: -1, speed: 12.2, minB: -210, maxB: 105 },
-      { kind: 'rickshaw', axis: 'z', lane: 5.4, pos: -56, dir: -1, speed: 10.2, minB: -210, maxB: 105 },
-      { kind: 'sedan', axis: 'z', lane: 5.4, pos: -102, dir: -1, speed: 12.5, minB: -210, maxB: 105 },
-      { kind: 'sedan', axis: 'z', lane: 5.4, pos: -148, dir: -1, speed: 11.8, minB: -210, maxB: 105 },
+      { kind: 'sedan', axis: 'z', lane: 5.4, pos: -14, dir: -1, speed: 12.2, minB: -210, maxB: 105 },
+      { kind: 'rickshaw', axis: 'z', lane: 5.4, pos: -58, dir: -1, speed: 10.6, minB: -210, maxB: 105 },
+      { kind: 'sedan', axis: 'z', lane: 5.4, pos: -104, dir: -1, speed: 12.5, minB: -210, maxB: 105 },
+      { kind: 'sedan', axis: 'z', lane: 5.4, pos: -152, dir: -1, speed: 11.8, minB: -210, maxB: 105 },
       // Shahrah-e-Faisal Southbound (LEFT lane x = -5.4, dir = +1 heading toward +Z)
-      { kind: 'sedan', axis: 'z', lane: -5.4, pos: -32, dir: 1, speed: 12.0, minB: -210, maxB: 105 },
-      { kind: 'police', axis: 'z', lane: -5.4, pos: -80, dir: 1, speed: 13.5, minB: -210, maxB: 105, isPursuit: true },
-      { kind: 'rickshaw', axis: 'z', lane: -5.4, pos: -128, dir: 1, speed: 9.8, minB: -210, maxB: 105 },
+      { kind: 'sedan', axis: 'z', lane: -5.4, pos: -26, dir: 1, speed: 12.0, minB: -210, maxB: 105 },
+      { kind: 'police', axis: 'z', lane: -5.4, pos: -76, dir: 1, speed: 13.5, minB: -210, maxB: 105, isPursuit: true },
+      { kind: 'rickshaw', axis: 'z', lane: -5.4, pos: -126, dir: 1, speed: 10.2, minB: -210, maxB: 105 },
       { kind: 'sedan', axis: 'z', lane: -5.4, pos: -176, dir: 1, speed: 11.6, minB: -210, maxB: 105 },
-      // Old Bazaar shortcut traffic (well-separated opposite lanes)
-      { kind: 'rickshaw', axis: 'x', lane: -166, pos: -65, dir: -1, speed: 8.2, minB: -185, maxB: 145 },
-      { kind: 'mafia', axis: 'x', lane: -156, pos: -135, dir: 1, speed: 13.5, minB: -185, maxB: 145, isPursuit: true },
-      { kind: 'sedan', axis: 'x', lane: -156, pos: 50, dir: 1, speed: 11.2, minB: -185, maxB: 145 },
+      // Old Bazaar shortcut traffic (well clear of main intersection)
+      { kind: 'rickshaw', axis: 'x', lane: -166, pos: -95, dir: -1, speed: 8.6, minB: -185, maxB: 145 },
+      { kind: 'mafia', axis: 'x', lane: -156, pos: -140, dir: 1, speed: 13.5, minB: -185, maxB: 145, isPursuit: true },
+      { kind: 'sedan', axis: 'x', lane: -156, pos: 75, dir: 1, speed: 11.2, minB: -185, maxB: 145 },
       // Port Road Highway (separated opposite lanes)
       { kind: 'sedan', axis: 'z', lane: -179, pos: -80, dir: 1, speed: 14.0, minB: -210, maxB: 110 },
       { kind: 'rickshaw', axis: 'z', lane: -169, pos: 15, dir: -1, speed: 10.0, minB: -210, maxB: 110 },
-      // East Avenue & mid cross streets
+      // East Avenue & mid cross streets (starting well clear of center boulevard)
       { kind: 'sedan', axis: 'z', lane: 134, pos: -40, dir: 1, speed: 12.8, minB: -210, maxB: 110 },
-      { kind: 'sedan', axis: 'x', lane: -112, pos: -90, dir: 1, speed: 11.5, minB: -185, maxB: 145 },
-      { kind: 'rickshaw', axis: 'x', lane: -33, pos: 70, dir: -1, speed: 9.0, minB: -185, maxB: 145 },
+      { kind: 'sedan', axis: 'x', lane: -112, pos: -105, dir: 1, speed: 11.5, minB: -185, maxB: 145 },
+      { kind: 'rickshaw', axis: 'x', lane: -33, pos: 88, dir: -1, speed: 9.2, minB: -185, maxB: 145 },
     ];
 
     spawnList.forEach((s, i) => {
@@ -643,6 +776,7 @@ export class KarachiGameEngine {
         maxBound: s.maxB,
         isPursuit: Boolean(s.isPursuit),
         hitCooldown: 0,
+        stuckTimer: 0,
       });
     });
   }
@@ -656,8 +790,9 @@ export class KarachiGameEngine {
       [0xc7cdd6, 0x2d333b], // white kameez
     ];
     for (let i = 0; i < 12; i++) {
-      const side = i % 2 === 0 ? -12.4 : 12.4;
-      const z = 12 - i * 11;
+      const side = i % 2 === 0 ? -12.8 : 12.8;
+      // Start pedestrians ahead of the chase camera so nobody blocks the bottom HUD buttons
+      const z = -6 - i * 9.5;
       const [p, s] = outfitSets[i % outfitSets.length];
       const rig = buildCharacterRig(this.textures.contactShadow, 'ped', p, s);
       rig.root.position.set(side, 0.22, z);
@@ -667,9 +802,9 @@ export class KarachiGameEngine {
         x: side,
         z,
         dir: i % 3 === 0 ? 1 : -1,
-        minZ: -120,
-        maxZ: 24,
-        speed: 1.3 + (i % 4) * 0.25,
+        minZ: -126,
+        maxZ: -2,
+        speed: 1.5 + (i % 4) * 0.25,
         phase: Math.random() * Math.PI * 2,
       });
     }
@@ -1086,6 +1221,21 @@ export class KarachiGameEngine {
     if (this.disposed) return;
     this.savedAssets = await listStoredAssets();
 
+    // One-time reset of stale manual rotDeg saved before automatic nose-orientation detection
+    try {
+      if (localStorage.getItem('ks_auto_yaw_v2') !== '1') {
+        localStorage.setItem('ks_auto_yaw_v2', '1');
+        for (const a of this.savedAssets) {
+          if (a.rotDeg !== 0) {
+            await updateStoredAssetTransform(a.id, { rotDeg: 0 });
+          }
+        }
+        this.savedAssets = await listStoredAssets();
+      }
+    } catch {
+      // Ignore storage restrictions
+    }
+
     if (this.activeCustomCarId) {
       const rec = await getStoredAsset(this.activeCustomCarId);
       if (rec && rec.category === 'car') {
@@ -1118,6 +1268,7 @@ export class KarachiGameEngine {
       _tmpBox.setFromObject(model);
       _tmpBox.getSize(_tmpSize);
       _tmpBox.getCenter(_tmpCenter);
+      const autoYawDeg = computeAutoYawOffsetDeg(model, rec.category, _tmpSize);
       model.position.set(-_tmpCenter.x, -_tmpBox.min.y, -_tmpCenter.z);
 
       const lower = rec.name.toLowerCase();
@@ -1133,7 +1284,9 @@ export class KarachiGameEngine {
         id: rec.id,
         name: rec.name,
         model,
+        animations: gltf.animations || [],
         baseScale,
+        autoYawDeg,
         rotDeg: rec.rotDeg ?? 0,
         userScale: rec.scale ?? 1,
         triCount,
@@ -1166,6 +1319,8 @@ export class KarachiGameEngine {
           );
         }
       }
+      // Yield a frame so the intro promo video never freezes during background .glb parsing
+      await new Promise((resolve) => setTimeout(resolve, 0));
     }
 
     const newCharProtos: CustomModelProto[] = [];
@@ -1182,6 +1337,7 @@ export class KarachiGameEngine {
           );
         }
       }
+      await new Promise((resolve) => setTimeout(resolve, 0));
     }
 
     if (this.disposed) return;
@@ -1198,7 +1354,7 @@ export class KarachiGameEngine {
         const pivot = new THREE.Group();
         pivot.add(clonedModel);
         pivot.scale.setScalar(proto.baseScale * proto.userScale);
-        pivot.rotation.y = THREE.MathUtils.degToRad(proto.rotDeg);
+        pivot.rotation.y = THREE.MathUtils.degToRad(proto.autoYawDeg + proto.rotDeg);
 
         const root = new THREE.Group();
         const shadowW = proto.isBus ? 3.8 : proto.isBike ? 1.8 : 3.0;
@@ -1242,11 +1398,23 @@ export class KarachiGameEngine {
       dummyTorso.visible = false;
       this.peds.forEach((p, i) => {
         const proto = this.customCharProtos[i % this.customCharProtos.length];
-        const clonedModel = proto.model.clone(true);
+        // Use SkeletonUtils.clone so animated rigged Mixamo/RPM characters keep working skeletons
+        const clonedModel = SkeletonUtils.clone(proto.model);
         const pivot = new THREE.Group();
         pivot.add(clonedModel);
         pivot.scale.setScalar(proto.baseScale * proto.userScale);
-        pivot.rotation.y = THREE.MathUtils.degToRad(proto.rotDeg);
+        pivot.rotation.y = THREE.MathUtils.degToRad(proto.autoYawDeg + proto.rotDeg);
+
+        let mixer: THREE.AnimationMixer | undefined;
+        let charBones: CharBones | undefined;
+        if (proto.animations.length > 0) {
+          mixer = new THREE.AnimationMixer(clonedModel);
+          const action = mixer.clipAction(proto.animations[0]);
+          action.time = Math.random() * 1.2;
+          action.play();
+        } else {
+          charBones = captureAndRelaxCharBones(clonedModel);
+        }
 
         const root = new THREE.Group();
         const shadowPlane = new THREE.Mesh(
@@ -1278,6 +1446,8 @@ export class KarachiGameEngine {
         };
         p.isCustomGlb = true;
         p.customAssetId = proto.id;
+        p.mixer = mixer;
+        p.charBones = charBones;
       });
     }
   }
@@ -1291,7 +1461,7 @@ export class KarachiGameEngine {
       for (const ag of this.traffic) {
         if (ag.customAssetId === assetId && ag.rig.root.children[1]) {
           const pivot = ag.rig.root.children[1];
-          pivot.rotation.y = THREE.MathUtils.degToRad(rotDeg);
+          pivot.rotation.y = THREE.MathUtils.degToRad(proto.autoYawDeg + rotDeg);
           pivot.scale.setScalar(proto.baseScale * userScale);
         }
       }
@@ -1303,7 +1473,7 @@ export class KarachiGameEngine {
       for (const ped of this.peds) {
         if (ped.customAssetId === assetId && ped.rig.root.children[1]) {
           const pivot = ped.rig.root.children[1];
-          pivot.rotation.y = THREE.MathUtils.degToRad(rotDeg);
+          pivot.rotation.y = THREE.MathUtils.degToRad(proto.autoYawDeg + rotDeg);
           pivot.scale.setScalar(proto.baseScale * userScale);
         }
       }
@@ -1337,9 +1507,15 @@ export class KarachiGameEngine {
     _tmpBox.getSize(_tmpSize);
     _tmpBox.getCenter(_tmpCenter);
 
+    const lower = rec.name.toLowerCase();
+    const isBus = lower.includes('bus') || lower.includes('truck') || lower.includes('van');
+    const isBike = lower.includes('bike') || lower.includes('moto') || lower.includes('quad');
+    const targetLen = isBus ? 8.2 : isBike ? 2.6 : 4.85;
     const maxHoriz = Math.max(_tmpSize.x, _tmpSize.z, 0.001);
-    const baseScale = 4.85 / maxHoriz;
+    const baseScale = targetLen / maxHoriz;
+    const autoYawDeg = computeAutoYawOffsetDeg(model, 'car', _tmpSize);
     this.customModelBaseScale = baseScale;
+    this.customModelAutoYawDeg = autoYawDeg;
     this.customModelScale = rec.scale;
     this.customModelRotDeg = rec.rotDeg;
 
@@ -1348,7 +1524,7 @@ export class KarachiGameEngine {
     const innerPivot = new THREE.Group();
     innerPivot.add(model);
     innerPivot.scale.setScalar(baseScale * this.customModelScale);
-    innerPivot.rotation.y = THREE.MathUtils.degToRad(this.customModelRotDeg);
+    innerPivot.rotation.y = THREE.MathUtils.degToRad(this.customModelAutoYawDeg + this.customModelRotDeg);
 
     const root = new THREE.Group();
     const shadowPlane = new THREE.Mesh(
@@ -1429,7 +1605,9 @@ export class KarachiGameEngine {
     _tmpBox.getCenter(_tmpCenter);
 
     const baseScale = 1.78 / Math.max(_tmpSize.y, 0.001);
+    const autoYawDeg = computeAutoYawOffsetDeg(model, 'character', _tmpSize);
     this.customCharBaseScale = baseScale;
+    this.customCharAutoYawDeg = autoYawDeg;
     this.customCharScale = rec.scale;
     this.customCharRotDeg = rec.rotDeg;
 
@@ -1438,7 +1616,7 @@ export class KarachiGameEngine {
     const innerPivot = new THREE.Group();
     innerPivot.add(model);
     innerPivot.scale.setScalar(baseScale * this.customCharScale);
-    innerPivot.rotation.y = THREE.MathUtils.degToRad(this.customCharRotDeg);
+    innerPivot.rotation.y = THREE.MathUtils.degToRad(this.customCharAutoYawDeg + this.customCharRotDeg);
 
     const root = new THREE.Group();
     const shadowPlane = new THREE.Mesh(
@@ -1463,6 +1641,17 @@ export class KarachiGameEngine {
 
     this.scene.remove(this.activeFootRig.root);
     this.customCharWrapper = innerPivot;
+    if (this.customCharMixer) {
+      this.customCharMixer.stopAllAction();
+      this.customCharMixer = null;
+    }
+    this.customCharBones = undefined;
+    if (gltf.animations && gltf.animations.length > 0) {
+      this.customCharMixer = new THREE.AnimationMixer(model);
+      this.customCharMixer.clipAction(gltf.animations[0]).play();
+    } else {
+      this.customCharBones = captureAndRelaxCharBones(model);
+    }
     this.customCharName = rec.name;
     this.activeCustomCharId = rec.id;
     this.activeFootRig = {
@@ -1601,7 +1790,9 @@ export class KarachiGameEngine {
   public rotateCustomCar() {
     if (!this.customModelWrapper) return;
     this.customModelRotDeg = (this.customModelRotDeg + 90) % 360;
-    this.customModelWrapper.rotation.y = THREE.MathUtils.degToRad(this.customModelRotDeg);
+    this.customModelWrapper.rotation.y = THREE.MathUtils.degToRad(
+      this.customModelAutoYawDeg + this.customModelRotDeg
+    );
     if (this.activeCustomCarId) {
       void updateStoredAssetTransform(this.activeCustomCarId, { rotDeg: this.customModelRotDeg });
       this.savedAssets = this.savedAssets.map((a) =>
@@ -1630,7 +1821,9 @@ export class KarachiGameEngine {
   public rotateCustomChar() {
     if (!this.customCharWrapper) return;
     this.customCharRotDeg = (this.customCharRotDeg + 90) % 360;
-    this.customCharWrapper.rotation.y = THREE.MathUtils.degToRad(this.customCharRotDeg);
+    this.customCharWrapper.rotation.y = THREE.MathUtils.degToRad(
+      this.customCharAutoYawDeg + this.customCharRotDeg
+    );
     if (this.activeCustomCharId) {
       void updateStoredAssetTransform(this.activeCustomCharId, { rotDeg: this.customCharRotDeg });
       this.savedAssets = this.savedAssets.map((a) =>
@@ -1957,11 +2150,8 @@ export class KarachiGameEngine {
       this.lastHudEmit = now;
     }
 
-    if (this.isSoftwareGl) {
-      this.afterDraw(this.tick);
-    } else {
-      this.frameId = requestAnimationFrame(this.tick);
-    }
+    // Run smooth native requestAnimationFrame everywhere (removes artificial 80ms / 12 FPS software-GL cap)
+    this.frameId = requestAnimationFrame(this.tick);
   };
 
   private applyFastFallback() {
@@ -2242,7 +2432,17 @@ export class KarachiGameEngine {
         if (move !== 0) {
           this.footX -= Math.sin(this.footYaw) * move * runSpeed * dt;
           this.footZ -= Math.cos(this.footYaw) * move * runSpeed * dt;
-          this.animateWalk(this.activeFootRig, this.elapsed * (runSpeed > 6 ? 12 : 8));
+          if (this.customCharMixer) {
+            this.customCharMixer.update(dt * (runSpeed > 6 ? 1.35 : 0.95));
+          } else if (this.customCharBones) {
+            const s = Math.sin(this.elapsed * (runSpeed > 6 ? 11 : 7.5)) * 0.42;
+            if (this.customCharBones.leftLeg) this.customCharBones.leftLeg.rotation.x = this.customCharBones.leftLegBaseX + s;
+            if (this.customCharBones.rightLeg) this.customCharBones.rightLeg.rotation.x = this.customCharBones.rightLegBaseX - s;
+            if (this.customCharBones.leftArm) this.customCharBones.leftArm.rotation.x = -s * 0.55;
+            if (this.customCharBones.rightArm) this.customCharBones.rightArm.rotation.x = s * 0.55;
+          } else {
+            this.animateWalk(this.activeFootRig, this.elapsed * (runSpeed > 6 ? 12 : 8));
+          }
         } else {
           this.activeFootRig.leftLeg.rotation.x = 0;
           this.activeFootRig.rightLeg.rotation.x = 0;
@@ -2408,30 +2608,37 @@ export class KarachiGameEngine {
           ag.rig.wheels.forEach((w) => (w.rotation.x -= chaseSpd * dt * 2.1));
         }
       } else {
-        // Real lane spacing & anti-merge braking so traffic never drives on top of each other
+        // Deadlock-free traffic cruise: main boulevard (Z) ALWAYS has right-of-way over cross streets (X)
         let targetSpeed = ag.baseSpeed;
         for (let j = 0; j < this.traffic.length; j++) {
           const other = this.traffic[j];
           if (other === ag) continue;
-          const sepMin = (ag.length + other.length) * 0.5 + 5.2;
+          const sepMin = (ag.length + other.length) * 0.5 + 4.8;
           if (other.axis === ag.axis && other.dir === ag.dir) {
             const lateral = ag.axis === 'z' ? Math.abs(other.x - ag.x) : Math.abs(other.z - ag.z);
-            if (lateral < 3.6) {
+            if (lateral < 3.4) {
               const ahead = ag.axis === 'z' ? (other.z - ag.z) * ag.dir : (other.x - ag.x) * ag.dir;
-              if (ahead > 0 && ahead < sepMin + 9.0) {
-                targetSpeed = ahead < sepMin ? 0 : Math.min(targetSpeed, other.speed * 0.85);
+              if (ahead > 0 && ahead < sepMin + 7.5) {
+                targetSpeed = ahead < sepMin ? 0 : Math.min(targetSpeed, other.speed * 0.9);
               }
             }
-          } else {
-            // Cross-intersection anti-clipping yield
-            const dCross = Math.hypot(other.x - ag.x, other.z - ag.z);
-            if (dCross < sepMin * 0.95) {
-              const aheadDot =
-                ag.axis === 'z' ? (other.z - ag.z) * ag.dir : (other.x - ag.x) * ag.dir;
-              if (aheadDot > 0) targetSpeed = 0;
+          } else if (ag.axis === 'x' && other.axis === 'z') {
+            // Only cross-street cars yield briefly if a main-road vehicle is inside the crossing box
+            const aheadX = (other.x - ag.x) * ag.dir;
+            if (aheadX > 0 && aheadX < 12 && Math.abs(other.z - ag.z) < 9.5) {
+              targetSpeed = 0;
             }
           }
         }
+
+        // Stuck safety valve: no vehicle can ever sit deadlocked forever
+        if (targetSpeed < 0.5) {
+          ag.stuckTimer += dt;
+          if (ag.stuckTimer > 1.8) targetSpeed = ag.baseSpeed * 0.85;
+        } else {
+          ag.stuckTimer = 0;
+        }
+
         ag.speed += (targetSpeed - ag.speed) * Math.min(1, dt * 6);
 
         if (ag.axis === 'z') {
@@ -2490,12 +2697,24 @@ export class KarachiGameEngine {
       const visible = dx * dx + dz * dz <= _CULL_PED_SQ;
       p.rig.root.visible = visible;
       if (!visible) continue;
-      const bob = p.isCustomGlb ? Math.abs(Math.sin(this.elapsed * 5.2 + p.phase)) * 0.045 : 0;
-      p.rig.root.position.set(p.x, 0.22 + bob, p.z);
-      p.rig.root.rotation.y = p.dir === -1 ? 0 : Math.PI;
-      if (!p.isCustomGlb) {
-        this.animateWalk(p.rig, this.elapsed * 5.2 + p.phase);
+      if (p.mixer) {
+        p.mixer.update(dt * (0.85 + (p.speed - 1.5) * 0.25));
+        p.rig.root.position.set(p.x, 0.22, p.z);
+      } else if (p.charBones) {
+        const s = Math.sin(this.elapsed * 5.2 + p.phase) * 0.36;
+        if (p.charBones.leftLeg) p.charBones.leftLeg.rotation.x = p.charBones.leftLegBaseX + s;
+        if (p.charBones.rightLeg) p.charBones.rightLeg.rotation.x = p.charBones.rightLegBaseX - s;
+        if (p.charBones.leftArm) p.charBones.leftArm.rotation.x = -s * 0.48;
+        if (p.charBones.rightArm) p.charBones.rightArm.rotation.x = s * 0.48;
+        p.rig.root.position.set(p.x, 0.22 + Math.abs(Math.sin(this.elapsed * 5.2 + p.phase)) * 0.03, p.z);
+      } else {
+        const bob = p.isCustomGlb ? Math.abs(Math.sin(this.elapsed * 5.2 + p.phase)) * 0.03 : 0;
+        p.rig.root.position.set(p.x, 0.22 + bob, p.z);
+        if (!p.isCustomGlb) {
+          this.animateWalk(p.rig, this.elapsed * 5.2 + p.phase);
+        }
       }
+      p.rig.root.rotation.y = p.dir === -1 ? 0 : Math.PI;
     }
   }
 

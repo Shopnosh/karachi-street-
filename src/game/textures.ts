@@ -330,57 +330,47 @@ export function createTextureBundle(anisotropy: number): TextureBundle {
     return t;
   };
 
-  // --- Fast 512 Wet Karachi Asphalt Road (instant startup on mobile & PC!) ---
+  // --- Crisp, Realistic Karachi Asphalt Road (clean markings, zero blotchy dots) ---
   const [rc, rctx] = makeCanvas(512, 512);
-  rctx.fillStyle = '#1b1f26';
+  rctx.fillStyle = '#202630';
   rctx.fillRect(0, 0, 512, 512);
 
-  // Fast asphalt micro-grain
-  for (let i = 0; i < 2400; i++) {
-    const v = 18 + Math.floor(Math.random() * 32);
-    rctx.fillStyle = `rgb(${v},${v + 2},${v + 6})`;
+  // Subtle realistic asphalt aggregate grain
+  for (let i = 0; i < 3600; i++) {
+    const v = 24 + Math.floor(Math.random() * 24);
+    rctx.fillStyle = `rgb(${v},${v + 3},${v + 8})`;
     rctx.fillRect(Math.random() * 512, Math.random() * 512, 2, 2);
   }
-  // Glossy dark rain tire tracks reflecting sky
-  [90, 190, 280, 375].forEach((tx) => {
-    const g = rctx.createLinearGradient(tx - 28, 0, tx + 28, 0);
-    g.addColorStop(0, 'rgba(8,10,15,0)');
-    g.addColorStop(0.5, 'rgba(8,10,16,0.58)');
-    g.addColorStop(1, 'rgba(8,10,15,0)');
+
+  // Subtle worn dark tire tracks down both lanes
+  [105, 195, 315, 405].forEach((tx) => {
+    const g = rctx.createLinearGradient(tx - 24, 0, tx + 24, 0);
+    g.addColorStop(0, 'rgba(10,12,18,0)');
+    g.addColorStop(0.5, 'rgba(8,10,16,0.42)');
+    g.addColorStop(1, 'rgba(10,12,18,0)');
     rctx.fillStyle = g;
-    rctx.fillRect(tx - 28, 0, 56, 512);
+    rctx.fillRect(tx - 24, 0, 48, 512);
   });
 
-  // Reflected golden & cool streaks baked smoothly into wet asphalt (zero runtime cost!)
-  for (let i = 0; i < 16; i++) {
-    const px = 45 + Math.random() * 422;
-    const py = Math.random() * 512;
-    const pw = 14 + Math.random() * 36;
-    const ph = 42 + Math.random() * 100;
-    const isWarm = Math.random() > 0.35;
-    const pg = rctx.createRadialGradient(px, py, 3, px, py, ph * 0.5);
-    pg.addColorStop(0, isWarm ? 'rgba(255,195,95,0.16)' : 'rgba(130,200,255,0.16)');
-    pg.addColorStop(1, 'rgba(0,0,0,0)');
-    rctx.fillStyle = pg;
-    rctx.fillRect(px - pw, py - ph * 0.5, pw * 2, ph);
+  // Crisp continuous white curb shoulder stripes
+  rctx.fillStyle = 'rgba(232,236,242,0.82)';
+  rctx.fillRect(16, 0, 8, 512);
+  rctx.fillRect(488, 0, 8, 512);
+
+  // Sharp double-amber dashed center divider (classic Karachi boulevard feel)
+  rctx.fillStyle = 'rgba(245,190,66,0.9)';
+  for (let y = 18; y < 512; y += 84) {
+    rctx.fillRect(247, y, 6, 48);
+    rctx.fillRect(259, y, 6, 48);
   }
 
-  // Painted shoulder stripes
-  rctx.fillStyle = 'rgba(225,214,188,0.68)';
-  rctx.fillRect(17, 0, 7, 512);
-  rctx.fillRect(488, 0, 7, 512);
-
-  // Dashed lane lines
-  rctx.fillStyle = 'rgba(242,226,184,0.82)';
-  for (let y = 12; y < 512; y += 80) {
-    rctx.fillRect(252, y, 8, 43);
+  // Crisp subtle white outer lane dashes
+  rctx.fillStyle = 'rgba(226,232,240,0.42)';
+  for (let y = 26; y < 512; y += 104) {
+    rctx.fillRect(132, y, 4, 34);
+    rctx.fillRect(376, y, 4, 34);
   }
-  rctx.fillStyle = 'rgba(225,232,240,0.44)';
-  for (let y = 26; y < 512; y += 96) {
-    rctx.fillRect(128, y, 5, 37);
-    rctx.fillRect(379, y, 5, 37);
-  }
-  const roadAlbedo = track(finalizeColorTex(rc, anisotropy, 1, 9));
+  const roadAlbedo = track(finalizeColorTex(rc, anisotropy, 1, 1));
 
   // Lightweight puddle roughness map
   const [rgc, rgctx] = makeCanvas(256, 256);
