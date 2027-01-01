@@ -220,10 +220,10 @@ export function GarageCrewModal({
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <p className="font-display text-sm font-bold text-[#f5b942]">
-                    My .GLB Cars ({savedCars.length})
+                    My .GLB Vehicles ({savedCars.length})
                   </p>
                   <p className="text-[11px] text-slate-300">
-                    Saved permanently in browser storage
+                    GitHub models auto-apply to you &amp; road traffic
                   </p>
                 </div>
                 <input
@@ -239,10 +239,11 @@ export function GarageCrewModal({
                 />
                 <button
                   onClick={() => carFileRef.current?.click()}
-                  className="flex shrink-0 items-center gap-1.5 rounded-lg bg-[#f5b942] px-3 py-2 text-xs font-bold text-[#0c1017] hover:bg-[#fbbf24]"
+                  title="Optional: test a local .glb file from your PC"
+                  className="flex shrink-0 items-center gap-1.5 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-white/20"
                 >
                   <Upload className="h-3.5 w-3.5" />
-                  <span>Add .GLB</span>
+                  <span>Test PC</span>
                 </button>
               </div>
 
@@ -375,7 +376,7 @@ export function GarageCrewModal({
                     My .GLB Characters ({savedChars.length})
                   </p>
                   <p className="text-[11px] text-slate-300">
-                    Press F in-game to walk with your custom character
+                    GitHub models auto-apply to you &amp; street NPCs (F: On Foot)
                   </p>
                 </div>
                 <input
@@ -391,10 +392,11 @@ export function GarageCrewModal({
                 />
                 <button
                   onClick={() => charFileRef.current?.click()}
-                  className="flex shrink-0 items-center gap-1.5 rounded-lg bg-sky-400 px-3 py-2 text-xs font-bold text-[#0b0f17] hover:bg-sky-300"
+                  title="Optional: test a local .glb file from your PC"
+                  className="flex shrink-0 items-center gap-1.5 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-white/20"
                 >
                   <Upload className="h-3.5 w-3.5" />
-                  <span>Add .GLB</span>
+                  <span>Test PC</span>
                 </button>
               </div>
 

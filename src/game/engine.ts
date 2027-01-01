@@ -120,6 +120,8 @@ interface TrafficAgent {
   z: number;
   yaw: number;
   speed: number;
+  baseSpeed: number;
+  length: number;
   axis: 'x' | 'z';
   dir: 1 | -1;
   laneCoord: number;
@@ -127,6 +129,7 @@ interface TrafficAgent {
   maxBound: number;
   isPursuit: boolean;
   hitCooldown: number;
+  customAssetId?: string;
 }
 
 interface PedAgent {
@@ -138,6 +141,21 @@ interface PedAgent {
   maxZ: number;
   speed: number;
   phase: number;
+  isCustomGlb?: boolean;
+  customAssetId?: string;
+}
+
+interface CustomModelProto {
+  id: string;
+  name: string;
+  model: THREE.Object3D;
+  baseScale: number;
+  rotDeg: number;
+  userScale: number;
+  triCount: number;
+  isBus: boolean;
+  isBike: boolean;
+  length: number;
 }
 
 // Pre-allocated scratch math objects (zero GC allocations inside animate/physics loop)
@@ -309,6 +327,8 @@ export class KarachiGameEngine {
   private customCharBaseScale = 1;
   private customCharRotDeg = 0;
   private customCharScale = 1;
+  private customCarProtos: CustomModelProto[] = [];
+  private customCharProtos: CustomModelProto[] = [];
 
   // Loop & lifecycle
   private frameId = 0;
@@ -571,26 +591,27 @@ export class KarachiGameEngine {
       maxB: number;
       isPursuit?: boolean;
     }[] = [
-      // Bustling Shahrah-e-Faisal traffic
-      { kind: 'rickshaw', axis: 'z', lane: 5.8, pos: -18, dir: 1, speed: 9.5, minB: -210, maxB: 105 },
-      { kind: 'sedan', axis: 'z', lane: -5.4, pos: -32, dir: -1, speed: 12.5, minB: -210, maxB: 105 },
-      { kind: 'sedan', axis: 'z', lane: 4.5, pos: -64, dir: 1, speed: 13.0, minB: -210, maxB: 105 },
-      { kind: 'rickshaw', axis: 'z', lane: -6.2, pos: -115, dir: -1, speed: 9.0, minB: -210, maxB: 105 },
-      { kind: 'sedan', axis: 'z', lane: 5.2, pos: -145, dir: 1, speed: 11.5, minB: -210, maxB: 105 },
-      // Old Bazaar shortcut traffic
-      { kind: 'rickshaw', axis: 'x', lane: -165, pos: -65, dir: -1, speed: 7.5, minB: -185, maxB: 145 },
-      { kind: 'sedan', axis: 'x', lane: -158, pos: 50, dir: 1, speed: 11.0, minB: -185, maxB: 145 },
-      // Port Road Highway
-      { kind: 'sedan', axis: 'z', lane: -179, pos: -80, dir: 1, speed: 14.5, minB: -210, maxB: 110 },
-      { kind: 'rickshaw', axis: 'z', lane: -170, pos: 15, dir: -1, speed: 9.5, minB: -210, maxB: 110 },
-      // East Avenue
-      { kind: 'sedan', axis: 'z', lane: 134, pos: -40, dir: 1, speed: 13.0, minB: -210, maxB: 110 },
-      // Mid cross street
+      // Shahrah-e-Faisal Northbound (RIGHT lane x = +5.4, dir = -1 heading toward -Z)
+      { kind: 'sedan', axis: 'z', lane: 5.4, pos: -12, dir: -1, speed: 12.2, minB: -210, maxB: 105 },
+      { kind: 'rickshaw', axis: 'z', lane: 5.4, pos: -56, dir: -1, speed: 10.2, minB: -210, maxB: 105 },
+      { kind: 'sedan', axis: 'z', lane: 5.4, pos: -102, dir: -1, speed: 12.5, minB: -210, maxB: 105 },
+      { kind: 'sedan', axis: 'z', lane: 5.4, pos: -148, dir: -1, speed: 11.8, minB: -210, maxB: 105 },
+      // Shahrah-e-Faisal Southbound (LEFT lane x = -5.4, dir = +1 heading toward +Z)
+      { kind: 'sedan', axis: 'z', lane: -5.4, pos: -32, dir: 1, speed: 12.0, minB: -210, maxB: 105 },
+      { kind: 'police', axis: 'z', lane: -5.4, pos: -80, dir: 1, speed: 13.5, minB: -210, maxB: 105, isPursuit: true },
+      { kind: 'rickshaw', axis: 'z', lane: -5.4, pos: -128, dir: 1, speed: 9.8, minB: -210, maxB: 105 },
+      { kind: 'sedan', axis: 'z', lane: -5.4, pos: -176, dir: 1, speed: 11.6, minB: -210, maxB: 105 },
+      // Old Bazaar shortcut traffic (well-separated opposite lanes)
+      { kind: 'rickshaw', axis: 'x', lane: -166, pos: -65, dir: -1, speed: 8.2, minB: -185, maxB: 145 },
+      { kind: 'mafia', axis: 'x', lane: -156, pos: -135, dir: 1, speed: 13.5, minB: -185, maxB: 145, isPursuit: true },
+      { kind: 'sedan', axis: 'x', lane: -156, pos: 50, dir: 1, speed: 11.2, minB: -185, maxB: 145 },
+      // Port Road Highway (separated opposite lanes)
+      { kind: 'sedan', axis: 'z', lane: -179, pos: -80, dir: 1, speed: 14.0, minB: -210, maxB: 110 },
+      { kind: 'rickshaw', axis: 'z', lane: -169, pos: 15, dir: -1, speed: 10.0, minB: -210, maxB: 110 },
+      // East Avenue & mid cross streets
+      { kind: 'sedan', axis: 'z', lane: 134, pos: -40, dir: 1, speed: 12.8, minB: -210, maxB: 110 },
       { kind: 'sedan', axis: 'x', lane: -112, pos: -90, dir: 1, speed: 11.5, minB: -185, maxB: 145 },
-      { kind: 'rickshaw', axis: 'x', lane: -33, pos: 70, dir: -1, speed: 8.8, minB: -185, maxB: 145 },
-      // Patrol Police Cruiser & Mafia Interceptor SUV
-      { kind: 'police', axis: 'z', lane: -4.8, pos: -95, dir: 1, speed: 14, minB: -210, maxB: 110, isPursuit: true },
-      { kind: 'mafia', axis: 'x', lane: -162, pos: -135, dir: 1, speed: 15, minB: -185, maxB: 145, isPursuit: true },
+      { kind: 'rickshaw', axis: 'x', lane: -33, pos: 70, dir: -1, speed: 9.0, minB: -185, maxB: 145 },
     ];
 
     spawnList.forEach((s, i) => {
@@ -613,6 +634,8 @@ export class KarachiGameEngine {
         z,
         yaw,
         speed: s.speed,
+        baseSpeed: s.speed,
+        length: s.kind === 'rickshaw' ? 3.2 : 4.9,
         axis: s.axis,
         dir: s.dir,
         laneCoord: s.lane,
@@ -1079,7 +1102,212 @@ export class KarachiGameEngine {
         this.activeCustomCharId = null;
       }
     }
+    // Automatically upgrade road traffic & sidewalk pedestrians to use all saved/bundled .GLB models
+    await this.rebuildWorldCustomModels();
     if (!this.disposed) this.emitHud();
+  }
+
+  private async buildPrototypeFromRecord(rec: StoredAssetRecord): Promise<CustomModelProto | null> {
+    const blob = new Blob([rec.data], { type: 'model/gltf-binary' });
+    const url = URL.createObjectURL(blob);
+    try {
+      const gltf = await this.gltfLoader.loadAsync(url);
+      const model = gltf.scene;
+      const triCount = optimizeGlbScene(model);
+
+      _tmpBox.setFromObject(model);
+      _tmpBox.getSize(_tmpSize);
+      _tmpBox.getCenter(_tmpCenter);
+      model.position.set(-_tmpCenter.x, -_tmpBox.min.y, -_tmpCenter.z);
+
+      const lower = rec.name.toLowerCase();
+      const isBus = rec.category === 'car' && (lower.includes('bus') || lower.includes('truck') || lower.includes('van'));
+      const isBike = rec.category === 'car' && (lower.includes('bike') || lower.includes('moto') || lower.includes('quad'));
+      const length = rec.category === 'car' ? (isBus ? 8.2 : isBike ? 2.6 : 4.85) : 0.7;
+      const baseScale =
+        rec.category === 'car'
+          ? length / Math.max(_tmpSize.x, _tmpSize.z, 0.001)
+          : 1.78 / Math.max(_tmpSize.y, 0.001);
+
+      return {
+        id: rec.id,
+        name: rec.name,
+        model,
+        baseScale,
+        rotDeg: rec.rotDeg ?? 0,
+        userScale: rec.scale ?? 1,
+        triCount,
+        isBus,
+        isBike,
+        length,
+      };
+    } catch {
+      return null;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  private async rebuildWorldCustomModels() {
+    const carAssets = this.savedAssets.filter((a) => a.category === 'car');
+    const charAssets = this.savedAssets.filter((a) => a.category === 'character');
+
+    const newCarProtos: CustomModelProto[] = [];
+    for (const meta of carAssets) {
+      if (this.disposed) return;
+      const rec = await getStoredAsset(meta.id);
+      if (!rec) continue;
+      const proto = await this.buildPrototypeFromRecord(rec);
+      if (proto) {
+        newCarProtos.push(proto);
+        if (meta.triCount === 0 && proto.triCount > 0) {
+          this.savedAssets = this.savedAssets.map((a) =>
+            a.id === meta.id ? { ...a, triCount: proto.triCount } : a
+          );
+        }
+      }
+    }
+
+    const newCharProtos: CustomModelProto[] = [];
+    for (const meta of charAssets) {
+      if (this.disposed) return;
+      const rec = await getStoredAsset(meta.id);
+      if (!rec) continue;
+      const proto = await this.buildPrototypeFromRecord(rec);
+      if (proto) {
+        newCharProtos.push(proto);
+        if (meta.triCount === 0 && proto.triCount > 0) {
+          this.savedAssets = this.savedAssets.map((a) =>
+            a.id === meta.id ? { ...a, triCount: proto.triCount } : a
+          );
+        }
+      }
+    }
+
+    if (this.disposed) return;
+    this.customCarProtos = newCarProtos;
+    this.customCharProtos = newCharProtos;
+
+    // Replace blocky road traffic cars with lightweight shared clones of all uploaded .GLB vehicles
+    if (this.customCarProtos.length > 0) {
+      this.parkedBikeRig.root.visible = false;
+      const dummyBrakeMat = new THREE.MeshLambertMaterial({ color: 0xcc1e1e, emissive: 0xff1e27 });
+      this.traffic.forEach((ag, i) => {
+        const proto = this.customCarProtos[i % this.customCarProtos.length];
+        const clonedModel = proto.model.clone(true);
+        const pivot = new THREE.Group();
+        pivot.add(clonedModel);
+        pivot.scale.setScalar(proto.baseScale * proto.userScale);
+        pivot.rotation.y = THREE.MathUtils.degToRad(proto.rotDeg);
+
+        const root = new THREE.Group();
+        const shadowW = proto.isBus ? 3.8 : proto.isBike ? 1.8 : 3.0;
+        const shadowL = proto.isBus ? 9.2 : proto.isBike ? 3.2 : 5.6;
+        const shadowPlane = new THREE.Mesh(
+          new THREE.PlaneGeometry(shadowW, shadowL),
+          new THREE.MeshBasicMaterial({
+            map: this.textures.contactShadow,
+            transparent: true,
+            depthWrite: false,
+            opacity: 0.78,
+          })
+        );
+        shadowPlane.rotation.x = -Math.PI / 2;
+        shadowPlane.position.y = 0.03;
+        root.add(shadowPlane, pivot);
+        root.position.set(ag.x, 0, ag.z);
+        root.rotation.y = ag.yaw;
+
+        this.scene.remove(ag.rig.root);
+        this.scene.add(root);
+        ag.rig = {
+          root,
+          brakeMat: dummyBrakeMat,
+          wheels: [],
+          frontWheelPivots: [],
+          halfW: proto.isBus ? 1.4 : proto.isBike ? 0.6 : 1.1,
+          halfL: proto.length * 0.52,
+        };
+        ag.length = proto.length;
+        ag.customAssetId = proto.id;
+      });
+    } else {
+      this.parkedBikeRig.root.visible = true;
+    }
+
+    // Replace blocky sidewalk pedestrians with lightweight shared clones of all uploaded .GLB characters
+    if (this.customCharProtos.length > 0) {
+      const dummyLimb = new THREE.Group();
+      const dummyTorso = new THREE.Mesh(new THREE.BoxGeometry(0.01, 0.01, 0.01));
+      dummyTorso.visible = false;
+      this.peds.forEach((p, i) => {
+        const proto = this.customCharProtos[i % this.customCharProtos.length];
+        const clonedModel = proto.model.clone(true);
+        const pivot = new THREE.Group();
+        pivot.add(clonedModel);
+        pivot.scale.setScalar(proto.baseScale * proto.userScale);
+        pivot.rotation.y = THREE.MathUtils.degToRad(proto.rotDeg);
+
+        const root = new THREE.Group();
+        const shadowPlane = new THREE.Mesh(
+          new THREE.PlaneGeometry(0.95, 0.95),
+          new THREE.MeshBasicMaterial({
+            map: this.textures.contactShadow,
+            transparent: true,
+            depthWrite: false,
+            opacity: 0.72,
+          })
+        );
+        shadowPlane.rotation.x = -Math.PI / 2;
+        shadowPlane.position.y = 0.03;
+        root.add(shadowPlane, pivot);
+        root.position.set(p.x, 0.22, p.z);
+        root.rotation.y = p.dir === -1 ? 0 : Math.PI;
+
+        this.scene.remove(p.rig.root);
+        this.scene.add(root);
+        p.rig = {
+          root,
+          leftLeg: dummyLimb,
+          rightLeg: dummyLimb,
+          leftArm: dummyLimb,
+          rightArm: dummyLimb,
+          torso: dummyTorso,
+          headGroup: dummyLimb,
+          setOutfit: () => {},
+        };
+        p.isCustomGlb = true;
+        p.customAssetId = proto.id;
+      });
+    }
+  }
+
+  private syncCustomClonesTransform(assetId: string, category: 'car' | 'character', rotDeg: number, userScale: number) {
+    if (category === 'car') {
+      const proto = this.customCarProtos.find((p) => p.id === assetId);
+      if (!proto) return;
+      proto.rotDeg = rotDeg;
+      proto.userScale = userScale;
+      for (const ag of this.traffic) {
+        if (ag.customAssetId === assetId && ag.rig.root.children[1]) {
+          const pivot = ag.rig.root.children[1];
+          pivot.rotation.y = THREE.MathUtils.degToRad(rotDeg);
+          pivot.scale.setScalar(proto.baseScale * userScale);
+        }
+      }
+    } else {
+      const proto = this.customCharProtos.find((p) => p.id === assetId);
+      if (!proto) return;
+      proto.rotDeg = rotDeg;
+      proto.userScale = userScale;
+      for (const ped of this.peds) {
+        if (ped.customAssetId === assetId && ped.rig.root.children[1]) {
+          const pivot = ped.rig.root.children[1];
+          pivot.rotation.y = THREE.MathUtils.degToRad(rotDeg);
+          pivot.scale.setScalar(proto.baseScale * userScale);
+        }
+      }
+    }
   }
 
   private async applyCarRecord(rec: StoredAssetRecord, silent = false) {
@@ -1300,6 +1528,7 @@ export class KarachiGameEngine {
       await saveStoredAsset(record);
       this.savedAssets = await listStoredAssets();
       await this.applyCarRecord(record);
+      void this.rebuildWorldCustomModels();
     } catch {
       this.showToast('Could not load GLB (verify valid .glb/.gltf file)');
       this.emitHud();
@@ -1334,6 +1563,7 @@ export class KarachiGameEngine {
       await saveStoredAsset(record);
       this.savedAssets = await listStoredAssets();
       await this.applyCharRecord(record);
+      void this.rebuildWorldCustomModels();
     } catch {
       this.showToast('Could not load Character GLB');
       this.emitHud();
@@ -1363,6 +1593,7 @@ export class KarachiGameEngine {
       this.clearCustomChar();
     }
     this.savedAssets = await listStoredAssets();
+    void this.rebuildWorldCustomModels();
     this.showToast('Removed saved .GLB model');
     this.emitHud();
   }
@@ -1376,6 +1607,7 @@ export class KarachiGameEngine {
       this.savedAssets = this.savedAssets.map((a) =>
         a.id === this.activeCustomCarId ? { ...a, rotDeg: this.customModelRotDeg } : a
       );
+      this.syncCustomClonesTransform(this.activeCustomCarId, 'car', this.customModelRotDeg, this.customModelScale);
     }
     this.showToast(`Car angle: ${this.customModelRotDeg}°`);
     this.emitHud();
@@ -1390,6 +1622,7 @@ export class KarachiGameEngine {
       this.savedAssets = this.savedAssets.map((a) =>
         a.id === this.activeCustomCarId ? { ...a, scale: this.customModelScale } : a
       );
+      this.syncCustomClonesTransform(this.activeCustomCarId, 'car', this.customModelRotDeg, this.customModelScale);
     }
     this.emitHud();
   }
@@ -1403,6 +1636,7 @@ export class KarachiGameEngine {
       this.savedAssets = this.savedAssets.map((a) =>
         a.id === this.activeCustomCharId ? { ...a, rotDeg: this.customCharRotDeg } : a
       );
+      this.syncCustomClonesTransform(this.activeCustomCharId, 'character', this.customCharRotDeg, this.customCharScale);
     }
     this.showToast(`Character angle: ${this.customCharRotDeg}°`);
     this.emitHud();
@@ -1417,6 +1651,7 @@ export class KarachiGameEngine {
       this.savedAssets = this.savedAssets.map((a) =>
         a.id === this.activeCustomCharId ? { ...a, scale: this.customCharScale } : a
       );
+      this.syncCustomClonesTransform(this.activeCustomCharId, 'character', this.customCharRotDeg, this.customCharScale);
     }
     this.emitHud();
   }
@@ -2173,7 +2408,32 @@ export class KarachiGameEngine {
           ag.rig.wheels.forEach((w) => (w.rotation.x -= chaseSpd * dt * 2.1));
         }
       } else {
-        // Normal lane cruise
+        // Real lane spacing & anti-merge braking so traffic never drives on top of each other
+        let targetSpeed = ag.baseSpeed;
+        for (let j = 0; j < this.traffic.length; j++) {
+          const other = this.traffic[j];
+          if (other === ag) continue;
+          const sepMin = (ag.length + other.length) * 0.5 + 5.2;
+          if (other.axis === ag.axis && other.dir === ag.dir) {
+            const lateral = ag.axis === 'z' ? Math.abs(other.x - ag.x) : Math.abs(other.z - ag.z);
+            if (lateral < 3.6) {
+              const ahead = ag.axis === 'z' ? (other.z - ag.z) * ag.dir : (other.x - ag.x) * ag.dir;
+              if (ahead > 0 && ahead < sepMin + 9.0) {
+                targetSpeed = ahead < sepMin ? 0 : Math.min(targetSpeed, other.speed * 0.85);
+              }
+            }
+          } else {
+            // Cross-intersection anti-clipping yield
+            const dCross = Math.hypot(other.x - ag.x, other.z - ag.z);
+            if (dCross < sepMin * 0.95) {
+              const aheadDot =
+                ag.axis === 'z' ? (other.z - ag.z) * ag.dir : (other.x - ag.x) * ag.dir;
+              if (aheadDot > 0) targetSpeed = 0;
+            }
+          }
+        }
+        ag.speed += (targetSpeed - ag.speed) * Math.min(1, dt * 6);
+
         if (ag.axis === 'z') {
           ag.z += ag.dir * ag.speed * dt;
           if (ag.z > ag.maxBound) ag.z = ag.minBound;
@@ -2197,9 +2457,10 @@ export class KarachiGameEngine {
       ag.rig.root.visible = camDx * camDx + camDz * camDz <= _CULL_TRAFFIC_SQ;
 
       // Player vs Traffic collision
+      const hitRadius = Math.max(2.9, ag.length * 0.56);
       if (this.phase === 'playing' && this.inVehicle && ag.hitCooldown <= 0) {
         const d = Math.hypot(this.carX - ag.x, this.carZ - ag.z);
-        if (d < 3.4) {
+        if (d < hitRadius) {
           ag.hitCooldown = 0.7;
           const pushX = (this.carX - ag.x) / Math.max(0.1, d);
           const pushZ = (this.carZ - ag.z) / Math.max(0.1, d);
@@ -2229,9 +2490,12 @@ export class KarachiGameEngine {
       const visible = dx * dx + dz * dz <= _CULL_PED_SQ;
       p.rig.root.visible = visible;
       if (!visible) continue;
-      p.rig.root.position.set(p.x, 0.22, p.z);
+      const bob = p.isCustomGlb ? Math.abs(Math.sin(this.elapsed * 5.2 + p.phase)) * 0.045 : 0;
+      p.rig.root.position.set(p.x, 0.22 + bob, p.z);
       p.rig.root.rotation.y = p.dir === -1 ? 0 : Math.PI;
-      this.animateWalk(p.rig, this.elapsed * 5.2 + p.phase);
+      if (!p.isCustomGlb) {
+        this.animateWalk(p.rig, this.elapsed * 5.2 + p.phase);
+      }
     }
   }
 
