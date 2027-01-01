@@ -60,7 +60,7 @@ interface SavePayload {
  * into classic fast Lambert shaders (preserving textures, colors, alpha & glow)
  * so even lots of custom models run smoothly like GTA Vice City.
  */
-function optimizeGlbScene(model: THREE.Object3D): number {
+function optimizeGlbScene(model: THREE.Object3D, isCar = false): number {
   let triCount = 0;
   const matMap = new Map<THREE.Material, THREE.Material>();
 
@@ -72,18 +72,38 @@ function optimizeGlbScene(model: THREE.Object3D): number {
       src instanceof THREE.MeshStandardMaterial ||
       src instanceof THREE.MeshPhysicalMaterial
     ) {
-      const fast = new THREE.MeshLambertMaterial({
-        color: src.color.clone(),
-        map: src.map ?? null,
-        emissive: src.emissive ? src.emissive.clone() : new THREE.Color(0x000000),
-        emissiveMap: src.emissiveMap ?? null,
-        emissiveIntensity: src.emissiveIntensity ?? 1,
-        transparent: src.transparent,
-        opacity: src.opacity,
-        alphaTest: src.alphaTest,
-        side: src.side,
-        vertexColors: src.vertexColors,
-      });
+      const col = src.color.clone();
+      // Prevent ultra-dark untextured car paint (e.g. black patrol cars) from crushing into flat black
+      if (isCar && !src.map && col.r < 0.08 && col.g < 0.08 && col.b < 0.08) {
+        col.setHex(0x222730);
+      }
+      const fast = isCar
+        ? new THREE.MeshPhongMaterial({
+            color: col,
+            map: src.map ?? null,
+            emissive: src.emissive ? src.emissive.clone() : new THREE.Color(0x000000),
+            emissiveMap: src.emissiveMap ?? null,
+            emissiveIntensity: src.emissiveIntensity ?? 1,
+            specular: new THREE.Color(0x525d6e),
+            shininess: 46,
+            transparent: src.transparent,
+            opacity: src.opacity,
+            alphaTest: src.alphaTest,
+            side: src.side,
+            vertexColors: src.vertexColors,
+          })
+        : new THREE.MeshLambertMaterial({
+            color: col,
+            map: src.map ?? null,
+            emissive: src.emissive ? src.emissive.clone() : new THREE.Color(0x000000),
+            emissiveMap: src.emissiveMap ?? null,
+            emissiveIntensity: src.emissiveIntensity ?? 1,
+            transparent: src.transparent,
+            opacity: src.opacity,
+            alphaTest: src.alphaTest,
+            side: src.side,
+            vertexColors: src.vertexColors,
+          });
       if (fast.map) {
         fast.map.anisotropy = 1;
         fast.map.generateMipmaps = true;
@@ -241,7 +261,7 @@ function captureAndRelaxCharBones(root: THREE.Object3D): CharBones | undefined {
 
 interface TrafficAgent {
   rig: VehicleRig;
-  kind: 'sedan' | 'rickshaw' | 'police' | 'mafia';
+  kind: 'sedan' | 'rickshaw' | 'police' | 'mafia' | 'seaside_bike';
   x: number;
   z: number;
   yaw: number;
@@ -343,6 +363,7 @@ export class KarachiGameEngine {
   private camera: THREE.PerspectiveCamera;
   private keyLight: THREE.DirectionalLight;
   private hemiLight: THREE.HemisphereLight;
+  private ambientLight: THREE.AmbientLight;
   private fog: THREE.FogExp2;
   private textures: TextureBundle;
   private city: CityBuildResult;
@@ -536,11 +557,14 @@ export class KarachiGameEngine {
       420
     );
 
-    // Balanced 2-light rig with 1024x1024 PCFSoftShadowMap ONLY for the player vehicle/character
-    this.hemiLight = new THREE.HemisphereLight(0x7098cc, 0x453528, 1.15);
+    // Balanced 3-light rig with bright fill so dusk/night shadows never crush dark
+    this.ambientLight = new THREE.AmbientLight(0xd2e2fa, 0.95);
+    this.scene.add(this.ambientLight);
+
+    this.hemiLight = new THREE.HemisphereLight(0x9fc2f0, 0x705d4a, 2.2);
     this.scene.add(this.hemiLight);
 
-    this.keyLight = new THREE.DirectionalLight(0xffe3b5, 1.6);
+    this.keyLight = new THREE.DirectionalLight(0xffe9c7, 2.35);
     this.keyLight.position.set(22, 42, 20);
     this.keyLight.castShadow = !this.isLowEnd;
     this.keyLight.shadow.mapSize.set(1024, 1024);
@@ -739,25 +763,32 @@ export class KarachiGameEngine {
       { kind: 'police', axis: 'z', lane: -5.4, pos: -76, dir: 1, speed: 13.5, minB: -210, maxB: 105, isPursuit: true },
       { kind: 'rickshaw', axis: 'z', lane: -5.4, pos: -126, dir: 1, speed: 10.2, minB: -210, maxB: 105 },
       { kind: 'sedan', axis: 'z', lane: -5.4, pos: -176, dir: 1, speed: 11.6, minB: -210, maxB: 105 },
-      // Old Bazaar shortcut traffic (well clear of main intersection)
-      { kind: 'rickshaw', axis: 'x', lane: -166, pos: -95, dir: -1, speed: 8.6, minB: -185, maxB: 145 },
-      { kind: 'mafia', axis: 'x', lane: -156, pos: -140, dir: 1, speed: 13.5, minB: -185, maxB: 145, isPursuit: true },
-      { kind: 'sedan', axis: 'x', lane: -156, pos: 75, dir: 1, speed: 11.2, minB: -185, maxB: 145 },
+      // Old Bazaar shortcut traffic (centered neatly inside lanes)
+      { kind: 'rickshaw', axis: 'x', lane: -165.5, pos: -95, dir: -1, speed: 8.6, minB: -185, maxB: 145 },
+      { kind: 'mafia', axis: 'x', lane: -158.5, pos: -140, dir: 1, speed: 13.5, minB: -185, maxB: 145, isPursuit: true },
+      { kind: 'sedan', axis: 'x', lane: -158.5, pos: 75, dir: 1, speed: 11.2, minB: -185, maxB: 145 },
       // Port Road Highway (separated opposite lanes)
-      { kind: 'sedan', axis: 'z', lane: -179, pos: -80, dir: 1, speed: 14.0, minB: -210, maxB: 110 },
-      { kind: 'rickshaw', axis: 'z', lane: -169, pos: 15, dir: -1, speed: 10.0, minB: -210, maxB: 110 },
-      // East Avenue & mid cross streets (starting well clear of center boulevard)
+      { kind: 'sedan', axis: 'z', lane: -179.5, pos: -80, dir: 1, speed: 14.0, minB: -210, maxB: 110 },
+      { kind: 'rickshaw', axis: 'z', lane: -170.5, pos: 15, dir: -1, speed: 10.0, minB: -210, maxB: 110 },
+      // East Avenue & mid cross streets (centered inside lane markings)
       { kind: 'sedan', axis: 'z', lane: 134, pos: -40, dir: 1, speed: 12.8, minB: -210, maxB: 110 },
-      { kind: 'sedan', axis: 'x', lane: -112, pos: -105, dir: 1, speed: 11.5, minB: -185, maxB: 145 },
-      { kind: 'rickshaw', axis: 'x', lane: -33, pos: 88, dir: -1, speed: 9.2, minB: -185, maxB: 145 },
+      { kind: 'sedan', axis: 'x', lane: -113.2, pos: -105, dir: 1, speed: 11.5, minB: -185, maxB: 145 },
+      { kind: 'rickshaw', axis: 'x', lane: -38.5, pos: 88, dir: -1, speed: 9.2, minB: -185, maxB: 145 },
+      // Clifton Beach Seaside Bike Cruisers (auto-swaps to any uploaded quad/seaside bike .GLB!)
+      { kind: 'seaside_bike', axis: 'x', lane: 128, pos: -35, dir: 1, speed: 11.5, minB: -145, maxB: 145 },
+      { kind: 'seaside_bike', axis: 'x', lane: 138, pos: 55, dir: -1, speed: 12.2, minB: -145, maxB: 145 },
+      { kind: 'seaside_bike', axis: 'x', lane: 109, pos: -70, dir: 1, speed: 13.0, minB: -185, maxB: 155 },
     ];
 
     spawnList.forEach((s, i) => {
-      const rig = buildNpcVehicle(
-        this.textures.contactShadow,
-        s.kind,
-        sedans[i % sedans.length]
-      );
+      const rig =
+        s.kind === 'seaside_bike'
+          ? buildVehicleById('bike', this.textures.contactShadow, i % 2 === 0 ? '#e11d48' : '#0ea5e9', '#000000')
+          : buildNpcVehicle(
+              this.textures.contactShadow,
+              s.kind,
+              sedans[i % sedans.length]
+            );
       const x = s.axis === 'z' ? s.lane : s.pos;
       const z = s.axis === 'z' ? s.pos : s.lane;
       const yaw = s.axis === 'z' ? (s.dir === -1 ? 0 : Math.PI) : s.dir === -1 ? Math.PI / 2 : -Math.PI / 2;
@@ -773,7 +804,7 @@ export class KarachiGameEngine {
         yaw,
         speed: s.speed,
         baseSpeed: s.speed,
-        length: s.kind === 'rickshaw' ? 3.2 : 4.9,
+        length: s.kind === 'seaside_bike' ? 2.6 : s.kind === 'rickshaw' ? 3.2 : 4.9,
         axis: s.axis,
         dir: s.dir,
         laneCoord: s.lane,
@@ -992,65 +1023,73 @@ export class KarachiGameEngine {
       : (this.scene.background = new THREE.Color(0x1b2b4a)));
 
     if (this.weather === 'night_rain') {
-      // Bright, vivid moonlight + warm street-lit night (no murky darkness!)
-      bg.setHex(0x1d2f52);
-      this.fog.color.setHex(0x1d2f52);
-      this.fog.density = 0.0044;
-      this.renderer.toneMappingExposure = 1.42;
-      this.hemiLight.color.setHex(0x94b8ed);
-      this.hemiLight.groundColor.setHex(0x705842);
-      this.hemiLight.intensity = 2.15;
-      this.keyLight.color.setHex(0xfff0d1);
-      this.keyLight.intensity = 2.25;
+      // Bright, vivid moonlight + warm street-lit night (crystal clear visibility everywhere!)
+      bg.setHex(0x2c4268);
+      this.fog.color.setHex(0x2c4268);
+      this.fog.density = 0.0031;
+      this.renderer.toneMappingExposure = 1.62;
+      this.ambientLight.color.setHex(0xc8dcf7);
+      this.ambientLight.intensity = 1.12;
+      this.hemiLight.color.setHex(0xaac8f5);
+      this.hemiLight.groundColor.setHex(0x886e56);
+      this.hemiLight.intensity = 2.6;
+      this.keyLight.color.setHex(0xfff4dd);
+      this.keyLight.intensity = 2.55;
       this.city.roadMat.color.setHex(0xffffff);
       this.rainLines.visible = false;
       this.city.skyDome.visible = true;
-      this.city.stringBulbMat.color.setHex(0xffe9aa);
-      this.city.streetLightGlows.forEach((m) => m.color.setHex(0xffe49e));
+      this.city.stringBulbMat.color.setHex(0xfff0b8);
+      this.city.streetLightGlows.forEach((m) => m.color.setHex(0xffe8a8));
     } else if (this.weather === 'monsoon') {
-      // Clear, well-lit rainy atmosphere
-      bg.setHex(0x23354f);
-      this.fog.color.setHex(0x23354f);
-      this.fog.density = 0.0068;
-      this.renderer.toneMappingExposure = 1.36;
-      this.hemiLight.color.setHex(0x88b0e2);
-      this.hemiLight.groundColor.setHex(0x52483c);
-      this.hemiLight.intensity = 1.85;
-      this.keyLight.color.setHex(0xd8e8ff);
-      this.keyLight.intensity = 1.95;
-      this.city.roadMat.color.setHex(0xdbe8f8);
+      // Bright, crisp overcast rainy atmosphere (zero murky darkness)
+      bg.setHex(0x354d6e);
+      this.fog.color.setHex(0x3a5475);
+      this.fog.density = 0.0046;
+      this.renderer.toneMappingExposure = 1.54;
+      this.ambientLight.color.setHex(0xd0e2fa);
+      this.ambientLight.intensity = 0.96;
+      this.hemiLight.color.setHex(0xa6c8f2);
+      this.hemiLight.groundColor.setHex(0x736456);
+      this.hemiLight.intensity = 2.35;
+      this.keyLight.color.setHex(0xe8f2ff);
+      this.keyLight.intensity = 2.25;
+      this.city.roadMat.color.setHex(0xebf2fa);
       this.rainLines.visible = true;
       this.city.skyDome.visible = true;
-      this.city.stringBulbMat.color.setHex(0xffd782);
-      this.city.streetLightGlows.forEach((m) => m.color.setHex(0xffd782));
-    } else if (this.weather === 'dusk') {
-      // Warm golden-coral Karachi evening / sunset
-      bg.setHex(0x6b3f54);
-      this.fog.color.setHex(0x7d4c59);
-      this.fog.density = 0.0046;
-      this.renderer.toneMappingExposure = 1.26;
-      this.hemiLight.color.setHex(0xf5b18c);
-      this.hemiLight.groundColor.setHex(0x5c3e32);
-      this.hemiLight.intensity = 1.65;
-      this.keyLight.color.setHex(0xffab66);
-      this.keyLight.intensity = 2.35;
-      this.city.roadMat.color.setHex(0xf7e4d8);
-      this.rainLines.visible = false;
-      this.city.skyDome.visible = false;
       this.city.stringBulbMat.color.setHex(0xffe09c);
       this.city.streetLightGlows.forEach((m) => m.color.setHex(0xffe09c));
+    } else if (this.weather === 'dusk') {
+      // Bright warm golden-coral Karachi evening / sunset
+      bg.setHex(0xa66368);
+      this.fog.color.setHex(0xbd786c);
+      this.fog.density = 0.0034;
+      this.renderer.toneMappingExposure = 1.44;
+      this.ambientLight.color.setHex(0xffdfc9);
+      this.ambientLight.intensity = 0.85;
+      this.hemiLight.color.setHex(0xffc7a6);
+      this.hemiLight.groundColor.setHex(0x825d4c);
+      this.hemiLight.intensity = 2.2;
+      this.keyLight.color.setHex(0xffc185);
+      this.keyLight.intensity = 2.75;
+      this.city.roadMat.color.setHex(0xfcf0e8);
+      this.rainLines.visible = false;
+      this.city.skyDome.visible = false;
+      this.city.stringBulbMat.color.setHex(0xffe4a8);
+      this.city.streetLightGlows.forEach((m) => m.color.setHex(0xffe4a8));
     } else if (this.weather === 'afternoon') {
       // Bright sunlit midday Karachi sky
       bg.setHex(0x5ea8eb);
       this.fog.color.setHex(0x9bcdf5);
-      this.fog.density = 0.0036;
-      this.renderer.toneMappingExposure = 1.12;
+      this.fog.density = 0.0034;
+      this.renderer.toneMappingExposure = 1.18;
+      this.ambientLight.color.setHex(0xf0f7ff);
+      this.ambientLight.intensity = 0.48;
       this.hemiLight.color.setHex(0xe8f4ff);
-      this.hemiLight.groundColor.setHex(0x8c7b66);
-      this.hemiLight.intensity = 2.05;
+      this.hemiLight.groundColor.setHex(0x91806a);
+      this.hemiLight.intensity = 2.15;
       this.keyLight.color.setHex(0xfff8e6);
-      this.keyLight.intensity = 2.65;
-      this.city.roadMat.color.setHex(0xeeeeea);
+      this.keyLight.intensity = 2.7;
+      this.city.roadMat.color.setHex(0xf2f2ee);
       this.rainLines.visible = false;
       this.city.skyDome.visible = false;
       this.city.stringBulbMat.color.setHex(0xe2e8f0);
@@ -1059,13 +1098,15 @@ export class KarachiGameEngine {
       // Crisp bright Karachi morning
       bg.setHex(0x8cc2eb);
       this.fog.color.setHex(0xb3d6f2);
-      this.fog.density = 0.0042;
-      this.renderer.toneMappingExposure = 1.16;
+      this.fog.density = 0.0038;
+      this.renderer.toneMappingExposure = 1.22;
+      this.ambientLight.color.setHex(0xeef6ff);
+      this.ambientLight.intensity = 0.52;
       this.hemiLight.color.setHex(0xdef0ff);
-      this.hemiLight.groundColor.setHex(0x7c6e5c);
-      this.hemiLight.intensity = 1.85;
+      this.hemiLight.groundColor.setHex(0x877864);
+      this.hemiLight.intensity = 1.95;
       this.keyLight.color.setHex(0xffefd1);
-      this.keyLight.intensity = 2.4;
+      this.keyLight.intensity = 2.5;
       this.city.roadMat.color.setHex(0xe5e6e0);
       this.rainLines.visible = false;
       this.city.skyDome.visible = false;
@@ -1275,7 +1316,7 @@ export class KarachiGameEngine {
     try {
       const gltf = await this.gltfLoader.loadAsync(url);
       const model = gltf.scene;
-      const triCount = optimizeGlbScene(model);
+      const triCount = optimizeGlbScene(model, rec.category === 'car');
 
       _tmpBox.setFromObject(model);
       _tmpBox.getSize(_tmpSize);
@@ -1285,7 +1326,9 @@ export class KarachiGameEngine {
 
       const lower = rec.name.toLowerCase();
       const isBus = rec.category === 'car' && (lower.includes('bus') || lower.includes('truck') || lower.includes('van'));
-      const isBike = rec.category === 'car' && (lower.includes('bike') || lower.includes('moto') || lower.includes('quad'));
+      const isBike =
+        rec.category === 'car' &&
+        /(bike|moto|quad|atv|seaside|beach|scooter|cycle)/i.test(lower);
       const length = rec.category === 'car' ? (isBus ? 8.2 : isBike ? 2.6 : 4.85) : 0.7;
       const baseScale =
         rec.category === 'car'
@@ -1356,12 +1399,23 @@ export class KarachiGameEngine {
     this.customCarProtos = newCarProtos;
     this.customCharProtos = newCharProtos;
 
-    // Replace blocky road traffic cars with lightweight shared clones of all uploaded .GLB vehicles
+    // Replace city traffic with uploaded .GLB cars/buses and Clifton Beach seaside bikes with uploaded quad/bike .GLB
     if (this.customCarProtos.length > 0) {
-      this.parkedBikeRig.root.visible = false;
+      const cityCarProtos = this.customCarProtos.filter((p) => !p.isBike);
+      const bikeProtos = this.customCarProtos.filter((p) => p.isBike);
+      this.parkedBikeRig.root.visible = cityCarProtos.length === 0;
       const dummyBrakeMat = new THREE.MeshLambertMaterial({ color: 0xcc1e1e, emissive: 0xff1e27 });
       this.traffic.forEach((ag, i) => {
-        const proto = this.customCarProtos[i % this.customCarProtos.length];
+        const isSeaside = ag.kind === 'seaside_bike';
+        // Keep built-in coastal bike on Clifton Beach if no bike/quad .GLB is uploaded yet
+        const pool = isSeaside
+          ? bikeProtos
+          : cityCarProtos.length > 0
+            ? cityCarProtos
+            : this.customCarProtos;
+        if (pool.length === 0) return;
+
+        const proto = pool[i % pool.length];
         const clonedModel = proto.model.clone(true);
         const pivot = new THREE.Group();
         pivot.add(clonedModel);
@@ -1503,7 +1557,7 @@ export class KarachiGameEngine {
 
     const gltf = await this.gltfLoader.loadAsync(url);
     const model = gltf.scene;
-    const triCount = optimizeGlbScene(model);
+    const triCount = optimizeGlbScene(model, true);
 
     // Do NOT rotate un-centered .glb wheel meshes (their pivots often sit at car origin, making tires float over the roof)
     const autoWheels: THREE.Object3D[] = [];
@@ -1514,7 +1568,7 @@ export class KarachiGameEngine {
 
     const lower = rec.name.toLowerCase();
     const isBus = lower.includes('bus') || lower.includes('truck') || lower.includes('van');
-    const isBike = lower.includes('bike') || lower.includes('moto') || lower.includes('quad');
+    const isBike = /(bike|moto|quad|atv|seaside|beach|scooter|cycle)/i.test(lower);
     const targetLen = isBus ? 8.2 : isBike ? 2.6 : 4.85;
     const maxHoriz = Math.max(_tmpSize.x, _tmpSize.z, 0.001);
     const baseScale = targetLen / maxHoriz;

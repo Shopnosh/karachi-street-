@@ -44,18 +44,78 @@ const CHAR_KEYWORDS = [
   'female',
 ];
 
+const VEHICLE_KEYWORDS = [
+  'car',
+  'bus',
+  'truck',
+  'van',
+  'bike',
+  'quad',
+  'moto',
+  'atv',
+  'scooter',
+  'lamborghini',
+  'mercedes',
+  'mustang',
+  'pontiac',
+  'shelby',
+  'diablo',
+  'interceptor',
+  'patrol',
+  'hypersport',
+  'sport',
+  'sedan',
+  'suv',
+  'rickshaw',
+  'vino',
+];
+
+const BUILDING_KEYWORDS = [
+  'restaurant',
+  'mcdonalds',
+  'storefront',
+  'window_display',
+  'building',
+  'house',
+  'shop',
+  'mall',
+  'tower',
+  'hotel',
+];
+
 function isModelFile(name: string): boolean {
   return /\.(glb|gltf)$/i.test(name);
 }
 
+function isBuildingProp(filename: string): boolean {
+  const lower = filename.toLowerCase();
+  if (lower === 'cafe.glb' || lower.startsWith('cafe-')) return true;
+  return BUILDING_KEYWORDS.some((kw) => lower.includes(kw));
+}
+
 function isCharacterModel(filename: string): boolean {
   const lower = filename.toLowerCase();
+  // Always classify police interceptor cars, patrol Mercedes, etc. as VEHICLES, never walking pedestrians!
+  if (VEHICLE_KEYWORDS.some((kw) => lower.includes(kw))) return false;
   return CHAR_KEYWORDS.some((kw) => lower.includes(kw));
+}
+
+function baseStem(filename: string): string {
+  return filename
+    .toLowerCase()
+    .replace(/\.(glb|gltf)$/i, '')
+    .replace(/-v\d+$/i, '');
+}
+
+function versionRank(filename: string): number {
+  const m = filename.match(/-v(\d+)\.(glb|gltf)$/i);
+  return m ? parseInt(m[1], 10) : 0;
 }
 
 function formatModelName(filename: string): string {
   return filename
     .replace(/\.(glb|gltf)$/i, '')
+    .replace(/-v\d+$/i, '')
     .replace(/[_-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
@@ -80,17 +140,42 @@ function buildAutoManifest(rootDir: string): {
     }
   }
 
-  const registered = new Set<string>();
-  for (const entry of [...manifest.cars, ...manifest.characters]) {
-    if (entry?.file) {
-      registered.add(decodeURIComponent(path.basename(entry.file)).toLowerCase());
+  // Deduplicate by base stem (preferring higher -vN version when duplicates exist)
+  const bestByStem = new Map<string, string>();
+  const considerFile = (filename: string) => {
+    if (!isModelFile(filename) || isBuildingProp(filename)) return;
+    const stem = baseStem(filename);
+    const prev = bestByStem.get(stem);
+    if (!prev || versionRank(filename) >= versionRank(prev)) {
+      bestByStem.set(stem, filename);
+    }
+  };
+
+  if (fs.existsSync(modelsDir)) {
+    for (const f of fs.readdirSync(modelsDir)) {
+      considerFile(f);
     }
   }
 
-  const registerDiscovered = (filename: string) => {
-    const key = filename.toLowerCase();
-    if (registered.has(key)) return;
-    registered.add(key);
+  const rootFiles: string[] = [];
+  for (const f of fs.readdirSync(rootDir)) {
+    const full = path.resolve(rootDir, f);
+    if (isModelFile(f) && fs.statSync(full).isFile()) {
+      rootFiles.push(f);
+      considerFile(f);
+    }
+  }
+
+  const registered = new Set<string>();
+  for (const entry of [...manifest.cars, ...manifest.characters]) {
+    if (entry?.file) {
+      registered.add(baseStem(decodeURIComponent(path.basename(entry.file))));
+    }
+  }
+
+  for (const [stem, filename] of bestByStem.entries()) {
+    if (registered.has(stem)) continue;
+    registered.add(stem);
     const entry: BundledModelEntry = {
       name: formatModelName(filename),
       file: `/models/${encodeURIComponent(filename)}`,
@@ -102,24 +187,15 @@ function buildAutoManifest(rootDir: string): {
     } else {
       manifest.cars.push(entry);
     }
-  };
-
-  if (fs.existsSync(modelsDir)) {
-    for (const f of fs.readdirSync(modelsDir)) {
-      if (isModelFile(f)) registerDiscovered(f);
-    }
   }
 
-  const rootFiles: string[] = [];
-  for (const f of fs.readdirSync(rootDir)) {
-    const full = path.resolve(rootDir, f);
-    if (isModelFile(f) && fs.statSync(full).isFile()) {
-      rootFiles.push(f);
-      registerDiscovered(f);
-    }
-  }
+  const activeRootFiles = rootFiles.filter((f) =>
+    [...manifest.cars, ...manifest.characters].some(
+      (entry) => decodeURIComponent(path.basename(entry.file)).toLowerCase() === f.toLowerCase()
+    )
+  );
 
-  return {manifest, rootFiles};
+  return {manifest, rootFiles: activeRootFiles};
 }
 
 export default defineConfig(() => {

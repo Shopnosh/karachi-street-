@@ -330,45 +330,80 @@ export function createTextureBundle(anisotropy: number): TextureBundle {
     return t;
   };
 
-  // --- Crisp, High-Contrast Realistic Karachi Asphalt Road ---
+  // --- Professional Realistic Karachi Asphalt Road ---
   const [rc, rctx] = makeCanvas(512, 512);
-  rctx.fillStyle = '#313844';
+  rctx.fillStyle = '#343c47';
   rctx.fillRect(0, 0, 512, 512);
 
-  // Fine stone asphalt aggregate grain
-  for (let i = 0; i < 4200; i++) {
-    const v = 38 + Math.floor(Math.random() * 28);
-    rctx.fillStyle = `rgb(${v},${v + 4},${v + 10})`;
-    rctx.fillRect(Math.random() * 512, Math.random() * 512, 2, 2);
+  // Subtle cross-road tonal bands (prevents flat wallpaper look)
+  for (let i = 0; i < 6; i++) {
+    const bx = i * 86;
+    const bg = rctx.createLinearGradient(bx, 0, bx + 86, 0);
+    bg.addColorStop(0, 'rgba(255,255,255,0)');
+    bg.addColorStop(0.5, i % 2 === 0 ? 'rgba(255,255,255,0.025)' : 'rgba(0,0,0,0.06)');
+    bg.addColorStop(1, 'rgba(255,255,255,0)');
+    rctx.fillStyle = bg;
+    rctx.fillRect(bx, 0, 86, 512);
   }
 
-  // Subtle darker worn tire tracks in each lane
-  [105, 195, 315, 405].forEach((tx) => {
-    const g = rctx.createLinearGradient(tx - 24, 0, tx + 24, 0);
-    g.addColorStop(0, 'rgba(12,15,22,0)');
-    g.addColorStop(0.5, 'rgba(12,15,22,0.38)');
-    g.addColorStop(1, 'rgba(12,15,22,0)');
+  // Multi-tone fine granite asphalt aggregate grain
+  for (let i = 0; i < 6500; i++) {
+    const v = 30 + Math.floor(Math.random() * 34);
+    const sz = Math.random() > 0.85 ? 2 : 1;
+    rctx.fillStyle = `rgb(${v},${v + 2},${v + 5})`;
+    rctx.fillRect(Math.random() * 512, Math.random() * 512, sz, sz);
+  }
+
+  // Subtle gutter drainage shadow right inside both curbs
+  const leftGutter = rctx.createLinearGradient(0, 0, 32, 0);
+  leftGutter.addColorStop(0, 'rgba(8,10,14,0.65)');
+  leftGutter.addColorStop(1, 'rgba(8,10,14,0)');
+  rctx.fillStyle = leftGutter;
+  rctx.fillRect(0, 0, 32, 512);
+
+  const rightGutter = rctx.createLinearGradient(480, 0, 512, 0);
+  rightGutter.addColorStop(0, 'rgba(8,10,14,0)');
+  rightGutter.addColorStop(1, 'rgba(8,10,14,0.65)');
+  rctx.fillStyle = rightGutter;
+  rctx.fillRect(480, 0, 32, 512);
+
+  // Realistic worn tire tracks in all 4 lanes
+  [88, 178, 334, 424].forEach((tx) => {
+    const g = rctx.createLinearGradient(tx - 22, 0, tx + 22, 0);
+    g.addColorStop(0, 'rgba(10,12,16,0)');
+    g.addColorStop(0.5, 'rgba(10,12,16,0.34)');
+    g.addColorStop(1, 'rgba(10,12,16,0)');
     rctx.fillStyle = g;
-    rctx.fillRect(tx - 24, 0, 48, 512);
+    rctx.fillRect(tx - 22, 0, 44, 512);
   });
 
-  // Crisp continuous white edge curb lines
-  rctx.fillStyle = 'rgba(242,245,250,0.92)';
-  rctx.fillRect(14, 0, 10, 512);
-  rctx.fillRect(488, 0, 10, 512);
+  // Subtle sealed asphalt crack lines for real-world texture
+  rctx.strokeStyle = 'rgba(14,17,22,0.45)';
+  rctx.lineWidth = 1.5;
+  rctx.beginPath();
+  rctx.moveTo(148, 0);
+  rctx.bezierCurveTo(154, 140, 140, 320, 150, 512);
+  rctx.stroke();
+  rctx.beginPath();
+  rctx.moveTo(362, 0);
+  rctx.bezierCurveTo(356, 180, 370, 360, 360, 512);
+  rctx.stroke();
 
-  // Bold double-amber dashed Karachi center divider
-  rctx.fillStyle = 'rgba(250,198,68,0.96)';
-  for (let y = 16; y < 512; y += 84) {
-    rctx.fillRect(246, y, 7, 50);
-    rctx.fillRect(259, y, 7, 50);
-  }
+  // Crisp continuous white thermoplastic shoulder lines
+  rctx.fillStyle = 'rgba(236,240,245,0.88)';
+  rctx.fillRect(18, 0, 7, 512);
+  rctx.fillRect(487, 0, 7, 512);
 
-  // Clean outer white lane dashes
-  rctx.fillStyle = 'rgba(232,238,245,0.62)';
-  for (let y = 24; y < 512; y += 104) {
-    rctx.fillRect(130, y, 5, 38);
-    rctx.fillRect(377, y, 5, 38);
+  // Authentic solid double-amber Karachi boulevard center divider (with dark inner gap)
+  rctx.fillStyle = 'rgba(245,190,56,0.92)';
+  rctx.fillRect(247, 0, 6, 512);
+  rctx.fillRect(259, 0, 6, 512);
+
+  // Clean crisp white dashed lane dividers (proper highway rhythm)
+  rctx.fillStyle = 'rgba(234,239,246,0.72)';
+  for (let y = 18; y < 512; y += 96) {
+    rctx.fillRect(132, y, 5, 42);
+    rctx.fillRect(375, y, 5, 42);
   }
   const roadAlbedo = track(finalizeColorTex(rc, anisotropy, 1, 1));
 
@@ -391,45 +426,42 @@ export function createTextureBundle(anisotropy: number): TextureBundle {
   }
   const roadRoughness = track(finalizeDataTex(rgc, anisotropy, 1, 9));
 
-  // Fast asphalt bump map
-  const [bcMap, bmctx] = makeCanvas(128, 128);
-  bmctx.fillStyle = '#808080';
-  bmctx.fillRect(0, 0, 128, 128);
-  for (let i = 0; i < 1200; i++) {
-    const v = 96 + Math.floor(Math.random() * 68);
+  // Crisp asphalt aggregate bump map for realistic headlight/streetlamp sheen
+  const [bcMap, bmctx] = makeCanvas(256, 256);
+  bmctx.fillStyle = '#7f7f7f';
+  bmctx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 4200; i++) {
+    const v = 86 + Math.floor(Math.random() * 88);
     bmctx.fillStyle = `rgb(${v},${v},${v})`;
-    bmctx.fillRect(Math.random() * 128, Math.random() * 128, 2, 2);
+    bmctx.fillRect(Math.random() * 256, Math.random() * 256, 2, 2);
   }
-  const roadBump = track(finalizeDataTex(bmctx.canvas, anisotropy, 2, 18));
+  const roadBump = track(finalizeDataTex(bmctx.canvas, anisotropy, 2, 16));
 
-  // Sidewalk concrete pavers with yellow/black painted Karachi curb
+  // Interlocking concrete sidewalk pavers with crisp yellow/charcoal painted Karachi curb
   const [sc, sctx] = makeCanvas(256, 256);
-  sctx.fillStyle = '#33312e';
+  sctx.fillStyle = '#474542';
   sctx.fillRect(0, 0, 256, 256);
-  for (let i = 0; i < 1600; i++) {
-    const v = 35 + Math.floor(Math.random() * 28);
-    sctx.fillStyle = `rgb(${v},${v - 1},${v - 3})`;
-    sctx.fillRect(Math.random() * 256, Math.random() * 256, 3, 3);
+  for (let row = 0; row < 8; row++) {
+    const y = row * 32;
+    const offset = row % 2 === 0 ? 0 : 16;
+    for (let col = -1; col < 9; col++) {
+      const x = col * 32 + offset;
+      const shade = 64 + ((row * 17 + col * 31) % 16);
+      sctx.fillStyle = `rgb(${shade},${shade - 2},${shade - 5})`;
+      sctx.fillRect(x + 1, y + 1, 30, 30);
+    }
   }
-  sctx.strokeStyle = '#1e1d1b';
-  sctx.lineWidth = 4;
-  for (let x = 0; x <= 256; x += 64) {
-    sctx.beginPath();
-    sctx.moveTo(x, 0);
-    sctx.lineTo(x, 256);
-    sctx.stroke();
+  for (let i = 0; i < 1200; i++) {
+    const v = 42 + Math.floor(Math.random() * 26);
+    sctx.fillStyle = `rgba(${v},${v},${v},0.35)`;
+    sctx.fillRect(Math.random() * 256, Math.random() * 256, 2, 2);
   }
-  for (let y = 0; y <= 256; y += 64) {
-    sctx.beginPath();
-    sctx.moveTo(0, y);
-    sctx.lineTo(256, y);
-    sctx.stroke();
-  }
+  // Yellow/charcoal painted kerb edge
   for (let x = 0; x < 256; x += 64) {
-    sctx.fillStyle = (x / 64) % 2 === 0 ? '#c49d2d' : '#181a1d';
+    sctx.fillStyle = (x / 64) % 2 === 0 ? '#d8aa2c' : '#20242b';
     sctx.fillRect(x, 238, 64, 18);
   }
-  const sidewalkAlbedo = track(finalizeColorTex(sc, anisotropy, 2, 18));
+  const sidewalkAlbedo = track(finalizeColorTex(sc, anisotropy, 2, 28));
 
   // Detailed Karachi facades
   const buildingFacades = [
@@ -511,14 +543,14 @@ export function createTextureBundle(anisotropy: number): TextureBundle {
     drawWetPoolTex('rgba(165,220,255,0.48)', 'rgba(90,165,255,0.16)')
   );
 
-  // Moody Karachi Rainy Night Sky Dome (gradient zenith -> glowing amber-blue horizon clouds)
+  // Luminous Karachi Twilight / Night Sky Dome (vivid moonlight blue -> warm amber city horizon glow)
   const [skc, skctx] = makeCanvas(512, 256);
   const skyGrad = skctx.createLinearGradient(0, 0, 0, 256);
-  skyGrad.addColorStop(0, '#070b14');
-  skyGrad.addColorStop(0.38, '#101829');
-  skyGrad.addColorStop(0.66, '#1c2436');
-  skyGrad.addColorStop(0.84, '#2f2930');
-  skyGrad.addColorStop(1, '#3b2e26'); // warm Karachi city smog glow at horizon!
+  skyGrad.addColorStop(0, '#233b66');
+  skyGrad.addColorStop(0.36, '#365180');
+  skyGrad.addColorStop(0.64, '#50648a');
+  skyGrad.addColorStop(0.84, '#7a6266');
+  skyGrad.addColorStop(1, '#9c725e'); // warm bright Karachi horizon glow
   skctx.fillStyle = skyGrad;
   skctx.fillRect(0, 0, 512, 256);
   for (let i = 0; i < 42; i++) {
@@ -526,7 +558,7 @@ export function createTextureBundle(anisotropy: number): TextureBundle {
     const cy = 60 + Math.random() * 145;
     const cr = 34 + Math.random() * 88;
     const cg = skctx.createRadialGradient(cx, cy, 4, cx, cy, cr);
-    cg.addColorStop(0, 'rgba(65,78,108,0.18)');
+    cg.addColorStop(0, 'rgba(135,165,215,0.22)');
     cg.addColorStop(1, 'rgba(0,0,0,0)');
     skctx.fillStyle = cg;
     skctx.fillRect(cx - cr, cy - cr * 0.45, cr * 2, cr * 0.9);

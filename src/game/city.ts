@@ -14,7 +14,7 @@ export interface CityBuildResult {
   colliders: BuildingCollider[];
   landmarks: GameLandmark[];
   roads: { x1: number; z1: number; x2: number; z2: number; w: number }[];
-  roadMat: THREE.MeshLambertMaterial;
+  roadMat: THREE.MeshPhongMaterial;
   landmarkMeshes: Map<string, THREE.Group>;
   stringBulbMat: THREE.MeshBasicMaterial;
   streetLightGlows: THREE.MeshBasicMaterial[];
@@ -171,7 +171,7 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
   // Extended urban ground (receives only the player's 1024x1024 PCFSoft shadow)
   const ground = new THREE.Mesh(
     new THREE.PlaneGeometry(1400, 1400),
-    new THREE.MeshLambertMaterial({ color: 0x16191f })
+    new THREE.MeshLambertMaterial({ color: 0x242a34 })
   );
   ground.rotation.x = -Math.PI / 2;
   ground.position.y = 0;
@@ -182,7 +182,7 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
   // Clifton Beach sand strip & Arabian Sea
   const sand = new THREE.Mesh(
     new THREE.PlaneGeometry(1400, 75),
-    new THREE.MeshLambertMaterial({ color: 0x4f4536 })
+    new THREE.MeshLambertMaterial({ color: 0x73634b })
   );
   sand.rotation.x = -Math.PI / 2;
   sand.position.set(0, 0.015, 152);
@@ -192,7 +192,7 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
 
   const seaMesh = new THREE.Mesh(
     new THREE.PlaneGeometry(1400, 520),
-    new THREE.MeshLambertMaterial({ color: 0x0a1c33 })
+    new THREE.MeshLambertMaterial({ color: 0x153659 })
   );
   seaMesh.rotation.x = -Math.PI / 2;
   seaMesh.position.set(0, -0.05, 440);
@@ -200,9 +200,31 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
   seaMesh.receiveShadow = false;
   group.add(seaMesh);
 
-  // Clean Asphalt Roads (per-road UV scaling prevents stretching; distinct Y eliminates Z-fighting at intersections)
-  const roadMat = new THREE.MeshLambertMaterial({
+  // Clifton Beach coastal promenade wall & crisp shoreline foam
+  const seaWall = new THREE.Mesh(
+    new THREE.BoxGeometry(420, 0.52, 1.4),
+    new THREE.MeshLambertMaterial({ color: 0x62666e })
+  );
+  seaWall.position.set(-15, 0.26, 114.6);
+  seaWall.castShadow = false;
+  seaWall.receiveShadow = false;
+  group.add(seaWall);
+
+  const seaFoam = new THREE.Mesh(
+    new THREE.PlaneGeometry(1400, 6.5),
+    new THREE.MeshBasicMaterial({ color: 0xcbe8ff, transparent: true, opacity: 0.42, depthWrite: false })
+  );
+  seaFoam.rotation.x = -Math.PI / 2;
+  seaFoam.position.set(0, 0.025, 184);
+  group.add(seaFoam);
+
+  // Realistic Bump-Mapped Asphalt Roads with subtle specular sheen (ultra-fast Phong shader)
+  const roadMat = new THREE.MeshPhongMaterial({
     map: textures.roadAlbedo,
+    bumpMap: textures.roadBump,
+    bumpScale: 0.04,
+    specular: new THREE.Color(0x2d3542),
+    shininess: 18,
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
@@ -232,7 +254,33 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
     group.add(roadMesh);
   }
 
-  // Sidewalks lining Shahrah-e-Faisal
+  // Clean unmarked asphalt Intersection Junction Pads (eliminates crossing yellow/white stripes!)
+  const junctionMat = new THREE.MeshPhongMaterial({
+    color: 0x313842,
+    bumpMap: textures.roadBump,
+    bumpScale: 0.035,
+    specular: new THREE.Color(0x363f4d),
+    shininess: 18,
+  });
+  const nsRoads = CITY_ROADS.filter((r) => Math.abs(r.z2 - r.z1) > Math.abs(r.x2 - r.x1));
+  const ewRoads = CITY_ROADS.filter((r) => Math.abs(r.x2 - r.x1) > Math.abs(r.z2 - r.z1));
+  for (const ns of nsRoads) {
+    for (const ew of ewRoads) {
+      const ix = ns.x1;
+      const iz = ew.z1;
+      const pad = new THREE.Mesh(
+        new THREE.PlaneGeometry(ns.w + 0.4, ew.w + 0.4),
+        junctionMat
+      );
+      pad.rotation.x = -Math.PI / 2;
+      pad.position.set(ix, 0.055, iz);
+      pad.castShadow = false;
+      pad.receiveShadow = true;
+      group.add(pad);
+    }
+  }
+
+  // Sidewalks lining Shahrah-e-Faisal with raised Karachi yellow/slate concrete kerbs
   const sidewalkMat = new THREE.MeshLambertMaterial({
     map: textures.sidewalkAlbedo,
   });
@@ -243,6 +291,77 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
     sw.receiveShadow = false;
     group.add(sw);
   });
+
+  // Painted concrete curb strips along Shahrah-e-Faisal road edges (between cross-streets)
+  const curbYellowMat = new THREE.MeshLambertMaterial({ color: 0xd9a82b });
+  const curbDarkMat = new THREE.MeshLambertMaterial({ color: 0x20252d });
+  const curbGeo = new THREE.BoxGeometry(0.32, 0.26, 2.2);
+  const curbYMatrices: THREE.Matrix4[] = [];
+  const curbDMatrices: THREE.Matrix4[] = [];
+  const medianSegs: [number, number][] = [
+    [94, 18],
+    [-25, 12],
+    [-100, -45],
+    [-152, -120],
+    [-210, -172],
+  ];
+  for (const [zStart, zEnd] of medianSegs) {
+    const zMin = Math.min(zStart, zEnd);
+    const zMax = Math.max(zStart, zEnd);
+    for (let z = zMin; z <= zMax; z += 2.25) {
+      const isY = Math.abs(Math.round(z / 2.25)) % 2 === 0;
+      [-10.0, 10.0].forEach((cx) => {
+        _pos.set(cx, 0.13, z);
+        _quat.identity();
+        _scale.set(1, 1, 1);
+        const m = new THREE.Matrix4().compose(_pos, _quat, _scale);
+        if (isY) curbYMatrices.push(m);
+        else curbDMatrices.push(m);
+      });
+    }
+  }
+  if (curbYMatrices.length > 0) {
+    const imY = new THREE.InstancedMesh(curbGeo, curbYellowMat, curbYMatrices.length);
+    curbYMatrices.forEach((m, i) => imY.setMatrixAt(i, m));
+    imY.instanceMatrix.needsUpdate = true;
+    group.add(imY);
+  }
+  if (curbDMatrices.length > 0) {
+    const imD = new THREE.InstancedMesh(curbGeo, curbDarkMat, curbDMatrices.length);
+    curbDMatrices.forEach((m, i) => imD.setMatrixAt(i, m));
+    imD.instanceMatrix.needsUpdate = true;
+    group.add(imD);
+  }
+
+  // Raised Shahrah-e-Faisal concrete center median islands + amber cat-eye reflectors (2 draw calls)
+  const medianMat = new THREE.MeshLambertMaterial({ color: 0x3b4048 });
+  const catEyeMat = new THREE.MeshBasicMaterial({ color: 0xffc845 });
+  const catEyeGeo = new THREE.BoxGeometry(0.18, 0.04, 0.28);
+  const catEyeMatrices: THREE.Matrix4[] = [];
+  for (const [zStart, zEnd] of medianSegs) {
+    const zMin = Math.min(zStart, zEnd);
+    const zMax = Math.max(zStart, zEnd);
+    const segLen = zMax - zMin;
+    if (segLen < 8) continue;
+    const midZ = (zMin + zMax) / 2;
+    const island = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.22, segLen - 4), medianMat);
+    island.position.set(0, 0.11, midZ);
+    island.castShadow = false;
+    island.receiveShadow = false;
+    group.add(island);
+    for (let z = zMin + 3; z <= zMax - 3; z += 5.5) {
+      _pos.set(0, 0.23, z);
+      _quat.identity();
+      _scale.set(1, 1, 1);
+      catEyeMatrices.push(new THREE.Matrix4().compose(_pos, _quat, _scale));
+    }
+  }
+  if (catEyeMatrices.length > 0) {
+    const catInst = new THREE.InstancedMesh(catEyeGeo, catEyeMat, catEyeMatrices.length);
+    catEyeMatrices.forEach((m, i) => catInst.setMatrixAt(i, m));
+    catInst.instanceMatrix.needsUpdate = true;
+    group.add(catInst);
+  }
 
   // Shared materials & InstancedMesh collectors (keeps draw calls well under 100!)
   const acMat = new THREE.MeshLambertMaterial({ color: 0x3b424c });
@@ -300,9 +419,9 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
     if (existing) return existing;
     const mat = new THREE.MeshLambertMaterial({
       map: tex,
-      emissive: new THREE.Color(isTower ? 0x223659 : 0x1a1510),
+      emissive: new THREE.Color(isTower ? 0x324b75 : 0x2b231b),
       emissiveMap: tex,
-      emissiveIntensity: isTower ? 0.92 : 0.48,
+      emissiveIntensity: isTower ? 1.12 : 0.72,
     });
     facadeMatCache.set(tex, mat);
     return mat;
@@ -714,28 +833,45 @@ export function buildKarachiCity(textures: TextureBundle): CityBuildResult {
   addArch(-18, -161, 18, Math.PI / 2, 0xf59e0b); // Burns Road arch
   addArch(0, 108, 22, 0, 0x38bdf8); // Clifton Beach arch
 
-  // Crisp zebra crosswalk stripes at Shahrah-e-Faisal intersections
+  // Crisp zebra crosswalk stripes & white stop bars cleanly flanking Shahrah-e-Faisal intersections
   const stripeMat = new THREE.MeshBasicMaterial({
-    color: 0xe2e8f0,
+    color: 0xeef2f7,
     transparent: true,
-    opacity: 0.78,
+    opacity: 0.84,
     depthWrite: false,
   });
-  const stripeGeo = new THREE.PlaneGeometry(1.1, 3.8);
+  const stripeGeo = new THREE.PlaneGeometry(0.95, 3.1);
+  const stopBarGeo = new THREE.PlaneGeometry(8.6, 0.48);
   const stripeMatrices: THREE.Matrix4[] = [];
-  [-33, -112, -161].forEach((iz) => {
-    for (let sx = -8.2; sx <= 8.2; sx += 2.35) {
-      _euler.set(-Math.PI / 2, 0, 0);
-      _quat.setFromEuler(_euler);
-      _pos.set(sx, 0.059, iz + 8.5);
-      _scale.set(1, 1, 1);
-      stripeMatrices.push(new THREE.Matrix4().compose(_pos, _quat, _scale));
-    }
+  const stopBarMatrices: THREE.Matrix4[] = [];
+  [-35, -110, -162].forEach((iz) => {
+    [-9.2, 9.2].forEach((offsetZ) => {
+      for (let sx = -8.0; sx <= 8.0; sx += 2.0) {
+        _euler.set(-Math.PI / 2, 0, 0);
+        _quat.setFromEuler(_euler);
+        _pos.set(sx, 0.058, iz + offsetZ);
+        _scale.set(1, 1, 1);
+        stripeMatrices.push(new THREE.Matrix4().compose(_pos, _quat, _scale));
+      }
+    });
+    _euler.set(-Math.PI / 2, 0, 0);
+    _quat.setFromEuler(_euler);
+    _scale.set(1, 1, 1);
+    // Northbound stop bar (right lane +X) & Southbound stop bar (left lane -X)
+    _pos.set(5.2, 0.058, iz + 11.8);
+    stopBarMatrices.push(new THREE.Matrix4().compose(_pos, _quat, _scale));
+    _pos.set(-5.2, 0.058, iz - 11.8);
+    stopBarMatrices.push(new THREE.Matrix4().compose(_pos, _quat, _scale));
   });
   const stripeInst = new THREE.InstancedMesh(stripeGeo, stripeMat, stripeMatrices.length);
   stripeMatrices.forEach((m, idx) => stripeInst.setMatrixAt(idx, m));
   stripeInst.instanceMatrix.needsUpdate = true;
   group.add(stripeInst);
+
+  const stopInst = new THREE.InstancedMesh(stopBarGeo, stripeMat, stopBarMatrices.length);
+  stopBarMatrices.forEach((m, idx) => stopInst.setMatrixAt(idx, m));
+  stopInst.instanceMatrix.needsUpdate = true;
+  group.add(stopInst);
 
   // Instanced Palm Trees along Clifton Beach (2 draw calls total instead of ~56!)
   for (let x = -180; x <= 170; x += 44) {
